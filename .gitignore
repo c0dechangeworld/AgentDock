@@ -1,0 +1,7 @@
+.DS_Store
+.build/
+.build-cache/
+.build-cache2/
+build/
+artifacts/
+*.zip

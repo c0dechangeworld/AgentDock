@@ -1,0 +1,15 @@
+[[configurations]]
+id = "user:start"
+name = "启动 AgentDock"
+kind = "shell"
+command = "bash"
+args = ["start.sh"]
+cwd = "."
+
+[[configurations]]
+id = "user:verify"
+name = "离线自检"
+kind = "shell"
+command = "bash"
+args = ["verify.sh"]
+cwd = "."

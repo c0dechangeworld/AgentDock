@@ -1,0 +1,10 @@
+{
+  "name": "agentdock",
+  "private": true,
+  "version": "1.0.0",
+  "description": "AgentDock：OpenIDEA 智能体账号坞，一键入口执行 start.sh / verify.sh",
+  "scripts": {
+    "start": "bash start.sh",
+    "verify": "bash verify.sh"
+  }
+}
