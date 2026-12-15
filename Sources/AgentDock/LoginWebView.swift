@@ -2,8 +2,8 @@ import AppKit
 import WebKit
 import SwiftUI
 
-/// App 内登录窗口：加载 WorkBuddy / OneID 登录页，用户在其中完成登录，
-/// 登录回调 URL 里的 authorization code 通过回调交给调用方换取访问令牌。
+/// App 内登录窗口：加载 WorkBuddy / OneID 登录页（支持国内版与国际版），
+/// 用户在其中完成登录，登录回调 URL 里的 authorization code 通过回调交给调用方换取访问令牌。
 ///
 /// 为什么不读桌面端 auth 文件：桌面端新登录账号（workbuddy 域）的令牌以
 /// `$wbEncrypted` 信封落盘，protector key 由构建期 payload 注入，运行期取不到；
@@ -24,7 +24,14 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
     /// 失败或用户取消。
     var onCancel: (() -> Void)?
 
-    private let loginURL = "https://www.workbuddy.cn/login?platform=agents&state=0&redirect_uri=https%3A%2F%2Fwww.workbuddy.cn%2Fconsole%2Faccounts"
+    private let edition: WorkBuddyEdition
+
+    init(edition: WorkBuddyEdition = .china) {
+        self.edition = edition
+        super.init()
+    }
+
+    private var loginURL: URL { edition.loginURL }
 
     func show() {
         Self.resetLog()
@@ -55,7 +62,7 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered, defer: false
         )
-        w.title = "登录 WorkBuddy"
+        w.title = edition == .international ? "登录 WorkBuddy 国际版" : "登录 WorkBuddy"
         w.center()
         w.delegate = self
         w.isReleasedWhenClosed = false
@@ -63,6 +70,24 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
         let config = WKWebViewConfiguration()
         // 一次性会话：登录窗口不和 App 其他 WebView、也不和下一次登录共享 cookie。
         config.websiteDataStore = .nonPersistent()
+
+        // 国际版登录页是原生 App WebView 流程：检测到 WorkBuddyLoginBridge 后，
+        // 会在登录成功时调用 GET /console/auth/login 并回传 accessToken。
+        // 这里注入桥接对象，优先走官方 token 交换链路。
+        if edition == .international {
+            let bridge = WKUserScript(source: """
+            (function () {
+              window.WorkBuddyLoginBridge = {
+                postMessage: function (message) {
+                  try {
+                    window.webkit.messageHandlers.wbToken.postMessage(String(message));
+                  } catch (e) {}
+                }
+              };
+            })();
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+            config.userContentController.addUserScript(bridge)
+        }
 
         // 官方登录页自己会完成 code 兑换。这里只 hook 网络响应，在
         // /signin/finalize 的 body 里拿到 access_token，不再自行复刻换码链
@@ -163,7 +188,10 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
             Task { @MainActor in
                 do {
                     // 重放要带上登录窗口自己的 cookie，否则 finalize 视为未登录。
-                    let cookies = await Self.cookieHeader(from: self.webView.configuration.websiteDataStore)
+                    let cookies = await Self.cookieHeader(
+                        from: self.webView.configuration.websiteDataStore,
+                        suffixes: self.cookieSuffixes
+                    )
                     let token = try await TokenReplay.token(from: url, cookies: cookies)
                     self.handle(token: token)
                 } catch {
@@ -192,8 +220,16 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
     }
 
     private func loadLogin() {
-        guard let url = URL(string: loginURL) else { return }
-        webView.load(URLRequest(url: url))
+        webView.load(URLRequest(url: loginURL))
+    }
+
+    private var cookieSuffixes: [String] {
+        switch edition {
+        case .china:
+            return ["workbuddy.cn", "codebuddy.cn"]
+        case .international:
+            return ["workbuddy.ai", "codebuddy.ai"]
+        }
     }
 
     // MARK: - WKNavigationDelegate
@@ -209,23 +245,100 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
             return
         }
         Self.debugLog("导航: \(url.absoluteString)")
-        if navigationAction.targetFrame?.isMainFrame == true, Self.isConsoleAPI(url) {
+        if navigationAction.targetFrame?.isMainFrame == true, isConsoleAPI(url) {
             Self.debugLog("拦截 console 接口导航，避免渲染裸 JSON: \(url.absoluteString)")
             decisionHandler(.cancel)
-            DispatchQueue.main.async { self.showCallbackNotice() }
+            DispatchQueue.main.async {
+                if self.edition == .international {
+                    self.exchangeInternationalToken()
+                } else {
+                    self.showCallbackNotice()
+                }
+            }
             return
         }
         decisionHandler(.allow)
     }
 
+    private var isExchangingToken = false
+
+    /// 国际版登录页不调用 /signin/finalize，而是把登录态放在 cookie 里。
+    /// 到达 redirect_uri（/console/accounts）说明登录已完成：在登录页同源上下文里
+    /// 调 /console/auth/login 生成 token，再从 /v2/plugin/auth/token 取回 accessToken。
+    /// 放在页面上下文执行可直接复用 WebView 的 cookie 与网络通道。
+    private func exchangeInternationalToken() {
+        guard !isExchangingToken else { return }
+        isExchangingToken = true
+        let host = edition.host
+        let js = """
+        const findToken = (o) => {
+          if (!o || typeof o !== 'object') return null;
+          if (typeof o.accessToken === 'string' && o.accessToken) return o.accessToken;
+          if (typeof o.access_token === 'string' && o.access_token) return o.access_token;
+          for (const k of Object.keys(o)) {
+            const v = o[k];
+            if (v && typeof v === 'object') {
+              const t = findToken(v);
+              if (t) return t;
+            }
+          }
+          return null;
+        };
+        const loginResp = await fetch('/console/auth/login?platform=agents&state=0&domain=\(host)', {
+          credentials: 'include',
+          headers: { 'Accept': 'application/json', 'X-Domain': '\(host)' }
+        });
+        const loginText = await loginResp.text();
+        let loginJSON = null;
+        try { loginJSON = JSON.parse(loginText); } catch (e) {}
+        const loginToken = findToken(loginJSON);
+        if (loginToken) return loginToken;
+        const tokenResp = await fetch('/v2/plugin/auth/token?state=0', {
+          credentials: 'include',
+          headers: { 'Accept': 'application/json', 'X-No-Authorization': 'true' }
+        });
+        const tokenText = await tokenResp.text();
+        let tokenJSON = null;
+        try { tokenJSON = JSON.parse(tokenText); } catch (e) {}
+        const token = findToken(tokenJSON);
+        if (token) return token;
+        throw new Error('login HTTP ' + loginResp.status + ' / token HTTP ' + tokenResp.status + ' -> ' + tokenText.slice(0, 160));
+        """
+        webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page) { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                switch result {
+                case let .success(value):
+                    if let token = value as? String, !token.isEmpty {
+                        Self.debugLog("国际版换取 access_token 成功: \(token.prefix(12))…")
+                        self.isExchangingToken = false
+                        self.handle(token: token)
+                        return
+                    }
+                    self.isExchangingToken = false
+                    let message = "令牌响应为空"
+                    Self.debugLog("国际版换取 access_token 失败: \(message)")
+                    self.showCallbackNotice(error: message)
+                case let .failure(error):
+                    self.isExchangingToken = false
+                    Self.debugLog("国际版换取 access_token 失败: \(error.localizedDescription)")
+                    self.showCallbackNotice(error: error.localizedDescription)
+                }
+            }
+        }
+    }
+
     /// redirect_uri 落在 `/console/*` 时服务端直接返回接口 JSON（accounts 列表）。
-    private static func isConsoleAPI(_ url: URL) -> Bool {
-        guard url.host == "www.workbuddy.cn" else { return false }
+    private func isConsoleAPI(_ url: URL) -> Bool {
+        guard url.host == edition.host else { return false }
         return url.path == "/console" || url.path.hasPrefix("/console/")
     }
 
     /// 拦截回调后的占位页：不显示接口 JSON，只说明正在收尾。
-    private func showCallbackNotice() {
+    private func showCallbackNotice(error: String? = nil) {
+        let detail = error.map {
+            "自动获取访问令牌失败：\($0)。请关闭本窗口后重试。"
+        } ?? "正在获取访问令牌，拿到后窗口会自动关闭。若长时间没有反应，请关闭本窗口后重试。"
         let html = """
         <html><head><meta charset="utf-8"><style>
         body{font:13px/1.6 -apple-system,BlinkMacSystemFont,sans-serif;margin:0;height:100vh;
@@ -235,17 +348,17 @@ final class LoginWindowController: NSObject, NSWindowDelegate, WKNavigationDeleg
         p{margin:0;color:#666}
         </style></head><body><div class="box">
         <h3>登录已完成</h3>
-        <p>正在获取访问令牌，拿到后窗口会自动关闭。若长时间没有反应，请关闭本窗口后重试。</p>
+        <p>\(detail)</p>
         </div></body></html>
         """
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    private static func cookieHeader(from store: WKWebsiteDataStore) async -> String {
+    private static func cookieHeader(from store: WKWebsiteDataStore, suffixes: [String]) async -> String {
         await withCheckedContinuation { continuation in
             store.httpCookieStore.getAllCookies { cookies in
                 let header = cookies
-                    .filter { $0.domain.hasSuffix("workbuddy.cn") || $0.domain.hasSuffix("codebuddy.cn") }
+                    .filter { cookie in suffixes.contains { cookie.domain.hasSuffix($0) } }
                     .map { "\($0.name)=\($0.value)" }
                     .joined(separator: "; ")
                 continuation.resume(returning: header)
@@ -305,6 +418,12 @@ private final class TokenMessageHandler: NSObject, WKScriptMessageHandler {
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
         if let token = json["token"] as? String, !token.isEmpty {
             onToken?(token)
+        } else if let token = json["accessToken"] as? String, !token.isEmpty {
+            onDebug?("WorkBuddyLoginBridge 返回 accessToken")
+            onToken?(token)
+        } else if let type = json["type"] as? String, type == "failed" {
+            let reason = (json["errorDescription"] as? String) ?? (json["error"] as? String) ?? "unknown"
+            onDebug?("WorkBuddyLoginBridge 失败: \(reason)")
         } else if let request = json["request"] as? String, !request.isEmpty {
             onRequest?(request)
         } else if let line = json["debug"] as? String {
@@ -364,6 +483,115 @@ enum TokenReplay {
     private static func findToken(in json: [String: Any]) -> String? {
         if let token = json["access_token"] as? String, !token.isEmpty { return token }
         if let nested = json["data"] as? [String: Any] { return findToken(in: nested) }
+        return nil
+    }
+}
+
+/// 国际版登录态换取令牌：
+/// 1. `/console/auth/login?platform=agents&state=<state>&domain=<host>`（带登录 cookie）
+/// 2. `/v2/plugin/auth/token?state=<state>` 取 accessToken。
+/// 与登录页内原生 WebView 桥接（WorkBuddyLoginBridge）走的是同一条链路。
+enum InternationalTokenExchange {
+    enum ExchangeError: LocalizedError {
+        case invalidURL
+        case http(String, Int)
+        case noToken(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .invalidURL: return "令牌交换地址无效"
+            case let .http(path, code): return "\(path) 返回 HTTP \(code)"
+            case let .noToken(path): return "\(path) 中没有 accessToken"
+            }
+        }
+    }
+
+    static func token(
+        edition: WorkBuddyEdition,
+        cookies: String,
+        state: String = "0"
+    ) async throws -> String {
+        guard var loginComponents = URLComponents(
+            url: edition.origin.appending(path: "/console/auth/login"),
+            resolvingAgainstBaseURL: false
+        ) else { throw ExchangeError.invalidURL }
+        loginComponents.queryItems = [
+            URLQueryItem(name: "platform", value: "agents"),
+            URLQueryItem(name: "state", value: state),
+            URLQueryItem(name: "domain", value: edition.host)
+        ]
+        guard let loginURL = loginComponents.url else { throw ExchangeError.invalidURL }
+
+        var loginRequest = URLRequest(url: loginURL, timeoutInterval: 20)
+        loginRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        loginRequest.setValue(edition.host, forHTTPHeaderField: "X-Domain")
+        loginRequest.setValue(edition.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
+        if !cookies.isEmpty {
+            loginRequest.setValue(cookies, forHTTPHeaderField: "Cookie")
+        }
+        let loginData = try await perform(loginRequest, path: "/console/auth/login")
+        if let token = findToken(in: loginData) { return token }
+
+        guard var tokenComponents = URLComponents(
+            url: edition.origin.appending(path: "/v2/plugin/auth/token"),
+            resolvingAgainstBaseURL: false
+        ) else { throw ExchangeError.invalidURL }
+        tokenComponents.queryItems = [URLQueryItem(name: "state", value: state)]
+        guard let tokenURL = tokenComponents.url else { throw ExchangeError.invalidURL }
+
+        // 登录态写入后令牌缓存可能稍有延迟，短轮询几次。
+        var lastError: Error = ExchangeError.noToken("/v2/plugin/auth/token")
+        for attempt in 0..<5 {
+            var tokenRequest = URLRequest(url: tokenURL, timeoutInterval: 20)
+            tokenRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+            tokenRequest.setValue("true", forHTTPHeaderField: "X-No-Authorization")
+            tokenRequest.setValue(edition.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
+            if !cookies.isEmpty {
+                tokenRequest.setValue(cookies, forHTTPHeaderField: "Cookie")
+            }
+            do {
+                let data = try await perform(tokenRequest, path: "/v2/plugin/auth/token")
+                if let token = findToken(in: data) { return token }
+                lastError = ExchangeError.noToken("/v2/plugin/auth/token")
+            } catch {
+                lastError = error
+            }
+            if attempt < 4 {
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+        }
+        throw lastError
+    }
+
+    private static func perform(_ request: URLRequest, path: String) async throws -> Data {
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            throw ExchangeError.http(path, -1)
+        }
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw ExchangeError.http(path, http.statusCode)
+        }
+        return data
+    }
+
+    static func findToken(in data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return findToken(in: object)
+    }
+
+    static func findToken(in object: Any) -> String? {
+        guard let dict = object as? [String: Any] else { return nil }
+        for key in ["accessToken", "access_token"] {
+            if let token = dict[key] as? String, !token.isEmpty { return token }
+        }
+        for value in dict.values {
+            if let nested = value as? [String: Any], let token = findToken(in: nested) {
+                return token
+            }
+        }
         return nil
     }
 }

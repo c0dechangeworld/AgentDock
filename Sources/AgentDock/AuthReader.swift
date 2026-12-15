@@ -185,6 +185,7 @@ struct AuthReader {
             return trimmed.isEmpty ? nil : trimmed
         }
         if let nickname = text(claims["nickname"]) { return nickname }
+        if let name = text(claims["name"]) { return name }
         if let username = text(claims["preferred_username"]) { return maskPhone(username) }
         if let email = text(claims["email"]) { return email }
         if let phone = text(claims["phone_number"]) { return maskPhone(phone) }
@@ -220,13 +221,13 @@ struct AuthReader {
 
     /// 用访问令牌查询 `/console/accounts`，取当前账号资料。
     /// 多账号时优先用令牌的 sub 对齐 uid，避免取成另一个账号。
-    static func fetchProfile(token: String) async -> Profile? {
-        guard let url = URL(string: "https://www.workbuddy.cn/console/accounts") else { return nil }
+    static func fetchProfile(token: String, edition: WorkBuddyEdition = .china) async -> Profile? {
+        let url = edition.accounts
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("https://www.workbuddy.cn/", forHTTPHeaderField: "Referer")
+        request.setValue(edition.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
 
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
@@ -263,8 +264,8 @@ struct AuthReader {
     }
 
     /// 登录添加时只需显示名。
-    static func fetchProfileName(token: String) async -> String? {
-        await fetchProfile(token: token)?.displayName
+    static func fetchProfileName(token: String, edition: WorkBuddyEdition = .china) async -> String? {
+        await fetchProfile(token: token, edition: edition)?.displayName
     }
 
     /// 网络不可用时的最小资料：从 JWT 声明取 uid / 昵称。

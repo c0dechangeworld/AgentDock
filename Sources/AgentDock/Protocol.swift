@@ -1,15 +1,48 @@
 import Foundation
 
-/// WorkBuddy 签到接口的固定配置。
-/// 主机与路径来自 WorkBuddy 桌面端 5.12.3 的 `main/account.js`
-/// （`billingPrefix = "/v2"`，`/billing/meter/daily-checkin`）。
-enum Endpoints {
-    static let origin = URL(string: "https://www.workbuddy.cn")!
-    static let checkinStatus = origin.appending(path: "/v2/billing/meter/checkin-activity-status")
-    static let dailyCheckin  = origin.appending(path: "/v2/billing/meter/daily-checkin")
-    static let accounts      = origin.appending(path: "/console/accounts")
+/// WorkBuddy 发行版：国内版使用 workbuddy.cn，国际版使用 workbuddy.ai。
+/// 两套账号与令牌互不通用；接口路径一致，仅域名不同。
+enum WorkBuddyEdition: String, Sendable {
+    case china
+    case international
+
+    var origin: URL {
+        switch self {
+        case .china:
+            return URL(string: "https://www.workbuddy.cn")!
+        case .international:
+            return URL(string: "https://www.workbuddy.ai")!
+        }
+    }
+
+    var host: String { origin.host ?? "" }
+
+    /// 内嵌登录窗口加载的官方登录页；redirect_uri 指向控制台账号接口，
+    /// 与 WorkBuddy 桌面端的登录入口保持一致。
+    var loginURL: URL {
+        switch self {
+        case .china:
+            return URL(string: "https://www.workbuddy.cn/login?platform=agents&state=0&redirect_uri=https%3A%2F%2Fwww.workbuddy.cn%2Fconsole%2Faccounts")!
+        case .international:
+            return URL(string: "https://www.workbuddy.ai/login?platform=agents&state=0&redirect_uri=https%3A%2F%2Fwww.workbuddy.ai%2Fconsole%2Faccounts")!
+        }
+    }
+
+    /// 主机与路径来自 WorkBuddy 桌面端的 `main/account.js`
+    /// （`billingPrefix = "/v2"`，`/billing/meter/daily-checkin`）。
+    var checkinStatus: URL {
+        origin.appending(path: "/v2/billing/meter/checkin-activity-status")
+    }
+    var dailyCheckin: URL {
+        origin.appending(path: "/v2/billing/meter/daily-checkin")
+    }
+    var accounts: URL {
+        origin.appending(path: "/console/accounts")
+    }
     /// 个人额度汇总（剩余/总额度）；桌面端同样使用该路径，不带 /v2 前缀。
-    static let resourceSummary = origin.appending(path: "/billing/meter/get-user-resource-summary")
+    var resourceSummary: URL {
+        origin.appending(path: "/billing/meter/get-user-resource-summary")
+    }
 }
 
 /// 签到业务码。

@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// 新增账号：WorkBuddy 只支持登录添加，Qoder 只支持粘贴 PAT。
+/// 新增账号：WorkBuddy / WorkBuddy 国际版只支持登录添加，Qoder 只支持粘贴 PAT。
 struct AddAccountSheet: View {
     @ObservedObject var store: CheckinStore
     @Environment(\.dismiss) private var dismiss
@@ -14,8 +14,9 @@ struct AddAccountSheet: View {
     // 登录添加：App 内嵌 WebView 完成 OAuth 登录，用 code 换取访问令牌后添加。
     @State private var loginStatus: String?
     @State private var loginController: LoginWindowController?
-    /// 登录成功后暂存的令牌；用户名回填到备注名，确认后点「添加」落盘。
+    /// 登录成功后暂存的令牌与平台；用户名回填到备注名，确认后点「添加」落盘。
     @State private var pendingToken: String?
+    @State private var pendingProvider: CheckinProvider?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -27,6 +28,12 @@ struct AddAccountSheet: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(loginController != nil)
+            .onChange(of: provider) { _ in
+                pendingToken = nil
+                pendingProvider = nil
+                loginStatus = nil
+                error = nil
+            }
 
             TextField("备注名（可选）", text: $name)
                 .textFieldStyle(.roundedBorder)
@@ -61,13 +68,15 @@ struct AddAccountSheet: View {
     private var canAdd: Bool {
         isQoder
             ? !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            : pendingToken != nil
+            : pendingToken != nil && pendingProvider == provider
     }
 
     @ViewBuilder
     private var loginSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("在弹出的登录窗口完成 WorkBuddy 登录（手机号 / 邮箱 / 微信），登录成功后会自动回填该账号的用户名，确认后点击「添加」。")
+            Text(provider == .workbuddyIntl
+                 ? "在弹出的登录窗口完成 WorkBuddy 国际版登录（Google / Microsoft / 邮箱），登录成功后会自动回填该账号的用户名，确认后点击「添加」。"
+                 : "在弹出的登录窗口完成 WorkBuddy 登录（手机号 / 邮箱 / 微信），登录成功后会自动回填该账号的用户名，确认后点击「添加」。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -108,14 +117,16 @@ struct AddAccountSheet: View {
     private func startLoginAdd() {
         error = nil
         pendingToken = nil
-        let controller = LoginWindowController()
+        pendingProvider = nil
+        let loginProvider = provider
+        let controller = LoginWindowController(edition: loginProvider.workBuddyEdition ?? .china)
         loginController = controller
         loginStatus = "正在打开登录窗口…"
 
         controller.onToken = { token in
             self.loginStatus = "登录成功，正在获取账号信息…"
             Task { @MainActor in
-                await self.finishLogin(token: token)
+                await self.finishLogin(token: token, provider: loginProvider)
             }
         }
         controller.onCancel = {
@@ -131,11 +142,13 @@ struct AddAccountSheet: View {
     /// 登录成功后先把用户名回填到备注名，确认后再由 `add()` 落盘。
     /// 优先用 `/console/accounts` 的昵称/手机号，失败时退回 JWT 声明。
     @MainActor
-    private func finishLogin(token: String) async {
+    private func finishLogin(token: String, provider loginProvider: CheckinProvider) async {
         loginController = nil
         pendingToken = token
+        pendingProvider = loginProvider
 
-        let display = await AuthReader.fetchProfileName(token: token)
+        let edition = loginProvider.workBuddyEdition ?? .china
+        let display = await AuthReader.fetchProfileName(token: token, edition: edition)
             ?? AuthReader.displayName(fromToken: token)
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let display {
             name = display
@@ -152,11 +165,11 @@ struct AddAccountSheet: View {
             if isQoder {
                 try store.addManualAccount(name: name, token: token, provider: .qoder)
             } else {
-                guard let token = pendingToken else {
+                guard let token = pendingToken, pendingProvider == provider else {
                     startLoginAdd()
                     return
                 }
-                try store.addManualAccount(name: name, token: token)
+                try store.addManualAccount(name: name, token: token, provider: provider)
             }
             dismiss()
         } catch {
@@ -218,7 +231,9 @@ struct EditAccountSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.4)))
                 Text(account.provider == .qoder
                      ? "更新 qoder.cn → 个人设置 → 服务集成 中生成的 pt- 开头 PAT；设备身份从 Qoder CN 客户端自动读取。"
-                     : "粘贴完整的 Bearer token（JWT）。")
+                     : (account.provider == .workbuddyIntl
+                        ? "粘贴完整的 Bearer token（JWT，WorkBuddy 国际版）。"
+                        : "粘贴完整的 Bearer token（JWT）。"))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

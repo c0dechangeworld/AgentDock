@@ -19,7 +19,7 @@ enum AccessToken {
     static func isUsable(_ token: String, provider: CheckinProvider = .workbuddy) -> Bool {
         let normalized = normalize(token)
         switch provider {
-        case .workbuddy:
+        case .workbuddy, .workbuddyIntl:
             return AuthReader.looksLikeToken(normalized)
         case .qoder:
             // Qoder PAT 以 pt- 开头；服务端也可能下发 jt-/drt-/jrt- 短期令牌。
@@ -44,7 +44,7 @@ enum AccountError: LocalizedError {
         case .emptyName:
             return "请填写账号备注名"
         case .invalidToken:
-            return "访问令牌格式无效：WorkBuddy 请粘贴 Bearer 后的 JWT；Qoder 请粘贴 pt- 开头的 PAT"
+            return "访问令牌格式无效：WorkBuddy / WorkBuddy 国际版请粘贴 Bearer 后的 JWT；Qoder 请粘贴 pt- 开头的 PAT"
         case let .duplicate(name):
             return "该登录态已属于账号「\(name)」"
         case .notFound:
@@ -58,6 +58,7 @@ enum AccountError: LocalizedError {
 /// 签到平台。新增平台时在此扩展，Store 按此字段分发到对应的签到客户端。
 enum CheckinProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     case workbuddy
+    case workbuddyIntl
     case qoder
 
     var id: String { rawValue }
@@ -65,9 +66,21 @@ enum CheckinProvider: String, Codable, CaseIterable, Sendable, Identifiable {
     var label: String {
         switch self {
         case .workbuddy: return "WorkBuddy"
+        case .workbuddyIntl: return "WorkBuddy 国际版"
         case .qoder: return "Qoder CN"
         }
     }
+
+    /// WorkBuddy 账号对应的发行版；Qoder 返回 nil。
+    var workBuddyEdition: WorkBuddyEdition? {
+        switch self {
+        case .workbuddy: return .china
+        case .workbuddyIntl: return .international
+        case .qoder: return nil
+        }
+    }
+
+    var isWorkBuddy: Bool { workBuddyEdition != nil }
 }
 
 /// 一个可签到的账号（WorkBuddy 或 Qoder CN）。
@@ -155,7 +168,7 @@ struct CheckinAccount: Identifiable, Codable, Equatable, Sendable {
 
     var sourceLabel: String {
         switch provider {
-        case .workbuddy:
+        case .workbuddy, .workbuddyIntl:
             return isLocal ? "桌面端登录态" : "登录添加"
         case .qoder:
             return "PAT 令牌"

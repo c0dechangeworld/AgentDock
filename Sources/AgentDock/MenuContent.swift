@@ -102,7 +102,7 @@ struct MenuContent: View {
             }
 
             if store.accounts.isEmpty {
-                Text("还没有账号。点击「添加账号」通过 WorkBuddy 登录添加，或粘贴 Qoder CN 的 PAT。")
+                Text("还没有账号。点击「添加账号」通过 WorkBuddy / WorkBuddy 国际版登录添加，或粘贴 Qoder CN 的 PAT。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -291,7 +291,7 @@ struct MenuContent: View {
                             .foregroundStyle(.green)
                             .help(account.provider == .qoder
                                   ? "OpenIDEA 的 Qoder CN 智能体当前使用该账号"
-                                  : "OpenIDEA 的 CodeBuddy 当前使用该账号")
+                                  : "OpenIDEA 的 CodeBuddy 当前使用该账号（\(account.provider.label)）")
                     }
                     Spacer(minLength: 6)
                     if busy {

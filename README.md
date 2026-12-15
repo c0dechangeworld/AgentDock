@@ -6,11 +6,11 @@
 
 **macOS 菜单栏里的智能体账号坞。**
 
-AgentDock 统一管理 WorkBuddy 与 Qoder CN 账号：多账号签到、额度查看，以及 OpenIDEA 中 CodeBuddy / Qoder CN 智能体的账号切换。所有账号与令牌只保存在本机。
+AgentDock 统一管理 WorkBuddy（国内版 / 国际版）与 Qoder CN 账号：多账号签到、额度查看，以及 OpenIDEA 中 CodeBuddy / Qoder CN 智能体的账号切换。所有账号与令牌只保存在本机。
 
 ## 功能
 
-- **多账号管理**：WorkBuddy 登录添加、Qoder CN PAT 添加；启用/暂停、编辑、删除、折叠列表。
+- **多账号管理**：WorkBuddy（国内版 / 国际版）登录添加、Qoder CN PAT 添加；启用/暂停、编辑、删除、折叠列表。
 - **每日签到**：一键全部签到，或每天定时自动签到（默认 10:05，可修改；3 小时补签窗口）。
 - **额度展示**：WorkBuddy 资源包剩余/总额度；Qoder 资源包剩余/总额度。
 - **OpenIDEA 账号切换**：
@@ -28,7 +28,7 @@ AgentDock 统一管理 WorkBuddy 与 Qoder CN 账号：多账号签到、额度�
   - WorkBuddy 账号
   - Qoder CN 客户端 + `qoderclicn`（用于 Qoder 签到与 OpenIDEA Qoder 集成）
   - OpenIDEA（账号切换目标）
-- 可访问 `workbuddy.cn`、`qoder.com.cn`
+- 可访问 `workbuddy.cn` / `workbuddy.ai`、`qoder.com.cn`
 
 ## 快速开始
 
@@ -67,14 +67,16 @@ AGENTDOCK_SDK=/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk ./build.sh
 
 ## 添加账号
 
-### WorkBuddy
+### WorkBuddy（国内版 / 国际版）
 
 1. 菜单栏打开 AgentDock，点「添加账号」。
-2. 平台选「WorkBuddy」。
-3. 点「登录并添加账号」，在弹出窗口完成手机号 / 邮箱 / 微信登录。
+2. 平台选「WorkBuddy」（国内版，`workbuddy.cn`）或「WorkBuddy 国际版」（`workbuddy.ai`）。
+3. 点「登录并添加账号」，在弹出窗口完成登录：
+   - 国内版：手机号 / 邮箱 / 微信；
+   - 国际版：Google / Microsoft / 邮箱。
 4. 登录成功后会自动回填用户名；确认备注名，点「添加」。
 
-WorkBuddy 只支持登录添加，不提供桌面端登录态和粘贴令牌入口。
+WorkBuddy 只支持登录添加，不提供桌面端登录态和粘贴令牌入口。国内版与国际版账号、令牌互不通用，接口路径一致、域名不同；签到、额度与 OpenIDEA 切换会按所选版本访问对应域名。
 
 ### Qoder CN
 
@@ -91,10 +93,10 @@ Qoder 签到依赖本机 Qoder CN 客户端的设备身份；请先安装并登�
 在 WorkBuddy 账号卡片点「切换使用」。AgentDock 会：
 
 - 首次切换前把原始登录态备份到 `<auth>.agentdock-orig`；
-- 写入 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`；
+- 写入 `~/Library/Application Support/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info`，`auth.domain` 按账号版本写入 `www.workbuddy.cn` 或 `www.workbuddy.ai`；
 - CodeBuddy CLI 监听该文件并自动重载账号。
 
-切换后新对话使用新账号，模型列表会按新账号重新拉取。当前账号显示绿色「OpenIDEA」徽标。
+国内版与国际版共用同一个 CodeBuddy 登录态文件，同一时间只有一个生效；切换后新对话使用新账号，模型列表会按新账号重新拉取。当前账号显示绿色「OpenIDEA」徽标。
 
 ### Qoder CN
 
@@ -141,12 +143,12 @@ Sources/AgentDock/
   AccountSheets.swift         # 添加 / 编辑账号
   CheckinStore.swift          # 账号状态、签到调度、OpenIDEA 切换
   Accounts.swift              # 账号模型与本地文件存储
-  AuthReader.swift            # WorkBuddy 登录态 / JWT / 账号资料
-  CheckinClient.swift         # WorkBuddy 签到、额度接口
+  AuthReader.swift            # WorkBuddy 登录态 / JWT / 账号资料（国内版 / 国际版）
+  CheckinClient.swift         # WorkBuddy 签到、额度接口（按发行版选择域名）
   QoderClient.swift           # Qoder CN 签到、PAT / 设备身份
   OpenIDEABridge.swift        # CodeBuddy 登录态投递
   OpenIDEAQoderBridge.swift   # Qoder CN 包装脚本与 agent 配置
-  LoginWebView.swift          # 内嵌 WorkBuddy 登录窗口
+  LoginWebView.swift          # 内嵌 WorkBuddy 登录窗口（国内版 / 国际版）
   Protocol.swift              # 状态、额度、端点定义
   CookieReader.swift          # 兼容旧 Cookie 登录态
 Sources/SelfTest/main.swift   # 离线自检

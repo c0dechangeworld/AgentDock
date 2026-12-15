@@ -218,7 +218,7 @@ final class CheckinStore: ObservableObject {
         // 未填备注名时从令牌里取用户名，避免落成「账号 N」。
         let preferred = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName: String
-        if preferred.isEmpty, provider == .workbuddy {
+        if preferred.isEmpty, provider.isWorkBuddy {
             resolvedName = AuthReader.displayName(fromToken: AccessToken.normalize(token)) ?? ""
         } else {
             resolvedName = preferred
@@ -285,16 +285,19 @@ final class CheckinStore: ObservableObject {
         defer { busyIDs.remove(id) }
         do {
             switch runtime.account.provider {
-            case .workbuddy:
+            case .workbuddy, .workbuddyIntl:
                 try await OpenIDEABridge.activate(runtime.account)
             case .qoder:
                 try OpenIDEAQoderBridge.activate(runtime.account)
             }
             syncOpenIDEAActiveAccount()
-            if runtime.account.provider == .workbuddy {
+            if runtime.account.provider.isWorkBuddy {
                 openIDEAError = activeAccountID == id
                     ? nil
                     : "登录态已写入，但没有读到该账号的令牌；请确认文件权限"
+                if openIDEAError == nil {
+                    openIDEAStatus = "CodeBuddy 已切换到「\(runtime.account.name)」（\(runtime.account.provider.label)）；新开对话即按新账号与模型执行"
+                }
             } else {
                 openIDEAError = activeQoderAccountID == id
                     ? nil
@@ -324,7 +327,7 @@ final class CheckinStore: ObservableObject {
     private func syncCodeBuddyActiveAccount() {
         if let uid = OpenIDEABridge.currentUID() {
             activeAccountID = accounts.first {
-                $0.account.provider == .workbuddy && OpenIDEABridge.uid(for: $0.account) == uid
+                $0.account.provider.isWorkBuddy && OpenIDEABridge.uid(for: $0.account) == uid
             }?.id
             if activeAccountID != nil { return }
         }
@@ -333,7 +336,7 @@ final class CheckinStore: ObservableObject {
             return
         }
         activeAccountID = accounts.first {
-            $0.account.provider == .workbuddy && OpenIDEABridge.token(for: $0.account) == token
+            $0.account.provider.isWorkBuddy && OpenIDEABridge.token(for: $0.account) == token
         }?.id
     }
 
@@ -393,7 +396,7 @@ final class CheckinStore: ObservableObject {
         var changed = false
         for index in accounts.indices {
             let account = accounts[index].account
-            guard account.provider == .workbuddy,
+            guard account.provider.isWorkBuddy,
                   let token = account.manualToken,
                   account.name.range(of: #"^账号 \d+$"#, options: .regularExpression) != nil,
                   let display = AuthReader.displayName(fromToken: token) else { continue }
@@ -516,7 +519,7 @@ final class CheckinStore: ObservableObject {
             return try auth.read()
         case let .manual(token):
             let normalized = AccessToken.normalize(token)
-            guard AccessToken.isUsable(normalized),
+            guard AccessToken.isUsable(normalized, provider: account.provider),
                   let source = URL(string: "manual://account/\(account.id.uuidString)") else {
                 throw AccountError.invalidToken
             }
@@ -539,9 +542,10 @@ final class CheckinStore: ObservableObject {
     private nonisolated static func refreshPayload(for account: CheckinAccount) async -> RunPayload {
         do {
             switch account.provider {
-            case .workbuddy:
+            case .workbuddy, .workbuddyIntl:
                 let session = try resolveSession(for: account)
-                let status = try await CheckinClient(session: session).fetchStatus()
+                let edition = account.provider.workBuddyEdition ?? .china
+                let status = try await CheckinClient(session: session, edition: edition).fetchStatus()
                 return RunPayload(id: account.id, status: status, expiry: session.expiresAt)
             case .qoder:
                 var client = QoderClient(token: try resolveQoderToken(for: account))
@@ -556,9 +560,10 @@ final class CheckinStore: ObservableObject {
     private nonisolated static func claimPayload(for account: CheckinAccount) async -> RunPayload {
         do {
             switch account.provider {
-            case .workbuddy:
+            case .workbuddy, .workbuddyIntl:
                 let session = try resolveSession(for: account)
-                let client = CheckinClient(session: session)
+                let edition = account.provider.workBuddyEdition ?? .china
+                let client = CheckinClient(session: session, edition: edition)
                 let outcome = try await client.claim()
                 let status = try? await client.fetchStatus()
                 return RunPayload(

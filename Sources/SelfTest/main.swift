@@ -306,6 +306,38 @@ do {
 } catch {
     expect("登录态文件写入", false)
 }
+let envHome = bridgeDir.appending(path: "home")
+do {
+    try OpenIDEABridge.syncEnvironmentCache(for: .international, home: envHome)
+    let envURL = OpenIDEABridge.environmentCacheURL(home: envHome)
+    let envText = try String(contentsOf: envURL, encoding: .utf8)
+    let envAttrs = try FileManager.default.attributesOfItem(atPath: envURL.path)
+    expect("国际版切换同步 CLI 环境缓存为 external", envText == "\"external\"")
+    expect("环境缓存权限为 0600",
+           (envAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    try OpenIDEABridge.syncEnvironmentCache(for: .china, home: envHome)
+    expect("国内版切换同步 CLI 环境缓存为 internal",
+           try String(contentsOf: envURL, encoding: .utf8) == "\"internal\"")
+} catch {
+    expect("同步 CLI 环境缓存", false)
+}
+expect("产品缓存键哈希与 CLI 一致",
+       OpenIDEABridge.md5Hex("CodeBuddy-Product-Cache:2.190.0")
+       == "25d1d37ffa73aba702785c6d145598aa"
+       && OpenIDEABridge.md5Hex("CodeBuddy-Environment-Cache")
+       == "3bab4ce61838088127d444e4cc042d6d")
+let cacheHome = bridgeDir.appending(path: "cachehome")
+let cacheDir = cacheHome.appending(path: ".codebuddy/local_storage")
+try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+let productCacheFile = cacheDir.appending(path: "entry_25d1d37ffa73aba702785c6d145598aa.info")
+try? Data("\"H4sI\"".utf8).write(to: productCacheFile)
+OpenIDEABridge.clearProductCache(home: cacheHome)
+expect("清除 CLI 产品缓存", !FileManager.default.fileExists(atPath: productCacheFile.path))
+let budgetSample = "if(isBudget(eA.contextWindow?.defaultLength))return eA.contextWindow.defaultLength;if(el.length>=2)return el[0];"
+let budgetPatched = OpenIDEABridge.maxContextDefaultPatched(budgetSample)
+expect("国际版多档上下文默认改为最大值",
+       budgetPatched?.contains("if(el.length>=2)return Math.max(...el);") == true
+       && OpenIDEABridge.maxContextDefaultPatched(budgetPatched ?? "") == nil)
 try? FileManager.default.removeItem(at: bridgeDir)
 
 // 17d. OpenIDEA：Qoder CN 智能体包装脚本与配置
@@ -372,6 +404,57 @@ if let machine = QoderMachine.load() {
     expect("load() 解析出成对设备身份", !machine.token.isEmpty && !machine.type.isEmpty)
 } else {
     print("SKIP  设备身份：本机未安装 Qoder CN / Qoder")
+}
+
+// 21. WorkBuddy 国际版：独立域名、登录入口与 OpenIDEA 登录态
+let intlEdition = CheckinProvider.workbuddyIntl.workBuddyEdition
+expect("国际版 provider 对应国际版发行版",
+       intlEdition == .international && CheckinProvider.workbuddy.workBuddyEdition == .china
+       && CheckinProvider.qoder.workBuddyEdition == nil)
+expect("国际版登录页指向 workbuddy.ai",
+       intlEdition?.loginURL.absoluteString
+       == "https://www.workbuddy.ai/login?platform=agents&state=0&redirect_uri=https%3A%2F%2Fwww.workbuddy.ai%2Fconsole%2Faccounts")
+expect("国内版登录页保持 workbuddy.cn",
+       CheckinProvider.workbuddy.workBuddyEdition?.loginURL.absoluteString
+       == "https://www.workbuddy.cn/login?platform=agents&state=0&redirect_uri=https%3A%2F%2Fwww.workbuddy.cn%2Fconsole%2Faccounts")
+expect("国际版签到接口指向 workbuddy.ai",
+       intlEdition?.checkinStatus.absoluteString
+       == "https://www.workbuddy.ai/v2/billing/meter/checkin-activity-status"
+       && intlEdition?.dailyCheckin.absoluteString
+       == "https://www.workbuddy.ai/v2/billing/meter/daily-checkin"
+       && intlEdition?.resourceSummary.absoluteString
+       == "https://www.workbuddy.ai/billing/meter/get-user-resource-summary"
+       && intlEdition?.accounts.absoluteString == "https://www.workbuddy.ai/console/accounts")
+expect("国内版签到接口保持 workbuddy.cn",
+       CheckinProvider.workbuddy.workBuddyEdition?.checkinStatus.absoluteString
+       == "https://www.workbuddy.cn/v2/billing/meter/checkin-activity-status")
+expect("国际版 JWT 校验通过", AccessToken.isUsable(sampleTokenB, provider: .workbuddyIntl))
+let intlAccount = CheckinAccount(name: "国际账号", provider: .workbuddyIntl,
+                                 credential: .manual(token: sampleTokenB))
+if let encoded = try? JSONEncoder().encode(intlAccount),
+   let decoded = try? JSONDecoder().decode(CheckinAccount.self, from: encoded) {
+    expect("国际版 provider 往返一致",
+           decoded.provider == .workbuddyIntl && decoded.provider.label == "WorkBuddy 国际版")
+} else {
+    expect("国际版 provider 往返一致", false)
+}
+let intlProfile = AuthReader.Profile(
+    uid: "uid-intl", nickname: "Intl User", phoneNumber: nil, email: "intl@example.com",
+    uin: nil, type: "personal", enterpriseId: nil, enterpriseName: nil,
+    avatarUrl: nil, editionType: nil, oneidAccountId: nil, accountType: nil
+)
+if let data = try? OpenIDEABridge.manualSessionData(
+       token: sampleTokenB, profile: intlProfile, name: "国际账号", edition: .international
+   ),
+   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+   let auth = root["auth"] as? [String: Any],
+   let account = root["account"] as? [String: Any] {
+    expect("国际版投递登录态写入国际版域名",
+           auth["domain"] as? String == "www.workbuddy.ai"
+           && auth["accessToken"] as? String == sampleTokenB
+           && account["uid"] as? String == "uid-intl")
+} else {
+    expect("国际版投递登录态写入国际版域名", false)
 }
 
 print(failures == 0 ? "\n全部通过" : "\n失败 \(failures) 项")

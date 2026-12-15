@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// 把 AgentDock 里的 WorkBuddy 账号投递给 OpenIDEA 的 CodeBuddy CLI。
@@ -87,10 +88,145 @@ enum OpenIDEABridge {
         }
     }
 
-    /// 把账号写入 CodeBuddy CLI 的登录态文件。运行中的 CLI 会自动感知变化。
+    /// 把账号写入 CodeBuddy CLI 的登录态文件。OpenIDEA 每个会话使用独立的 CLI 进程，
+    /// 新开会话会读取新登录态与环境缓存；不结束旧会话进程，避免打断当前对话。
     static func activate(_ account: CheckinAccount) async throws {
         let data = try await sessionData(for: account)
+        let edition = account.provider.workBuddyEdition
+        if let edition {
+            clearProductCache()
+            try syncEnvironmentCache(for: edition)
+            if edition == .international {
+                applyInternationalMaxContextDefault()
+            }
+        }
         try write(data, to: authFileURL)
+        guard let edition else { return }
+        // 已运行的旧版本 CLI 进程监听到登录态变化后，会用旧环境重写共享的
+        // 环境缓存与产品配置缓存（约 0.2s 内），这里等它写完后重新校准，
+        // 否则新任务会继续读到旧环境并命中 401。
+        for delay in [800_000_000, 2_000_000_000] as [UInt64] {
+            try? await Task.sleep(nanoseconds: delay)
+            guard currentEdition() == edition else { return }
+            clearProductCache()
+            try? syncEnvironmentCache(for: edition)
+        }
+    }
+
+    /// 当前登录态文件所属版本（按 auth.domain 判断）。
+    static func currentEdition() -> WorkBuddyEdition? {
+        guard let data = try? Data(contentsOf: authFileURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let auth = root["auth"] as? [String: Any],
+              let domain = auth["domain"] as? String, !domain.isEmpty else { return nil }
+        return domain.contains("workbuddy.ai") || domain.contains("codebuddy.ai")
+            ? .international
+            : .china
+    }
+
+    /// CodeBuddy CLI 会把解析出的网络环境缓存在
+    /// `~/.codebuddy/local_storage/entry_<md5("CodeBuddy-Environment-Cache")>.info`。
+    /// 国内环境写入 `internal` 后，即使登录态文件换成国际版令牌，CLI 仍会请求
+    /// copilot.tencent.com 并返回 401（界面提示 Authentication required）。
+    static func environmentCacheURL(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
+        home.appending(path: ".codebuddy/local_storage")
+            .appending(path: "entry_3bab4ce61838088127d444e4cc042d6d.info")
+    }
+
+    static func environmentCacheValue(for edition: WorkBuddyEdition) -> String {
+        switch edition {
+        case .china: return "internal"
+        case .international: return "external"
+        }
+    }
+
+    static func md5Hex(_ text: String) -> String {
+        Insecure.MD5.hash(data: Data(text.utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+    }
+
+    /// CLI 的本地安装版本，用于定位 `CodeBuddy-Product-Cache:<版本>` 缓存条目。
+    static var cliPackageVersion: String? {
+        let pkg = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support/ai.l0ng.openidea/agents/cli/codebuddy")
+            .appending(path: "lib/node_modules/@tencent-ai/codebuddy-code/package.json")
+        guard let data = try? Data(contentsOf: pkg),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let version = root["version"] as? String, !version.isEmpty else { return nil }
+        return version
+    }
+
+    /// CLI 把上一环境拉取到的产品配置（含模型目录）缓存在 `local_storage`；
+    /// 该缓存不区分账号版本，切到国际版后仍会生成国内版模型列表，需要清掉重拉。
+    static func productCacheURLs(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> [URL] {
+        let directory = home.appending(path: ".codebuddy/local_storage")
+        var keys = ["CodeBuddy-Product-Cache"]
+        if let version = cliPackageVersion {
+            keys.append("CodeBuddy-Product-Cache:\(version)")
+        }
+        return keys.map { directory.appending(path: "entry_\(md5Hex($0)).info") }
+    }
+
+    /// 清除 CLI 缓存的产品配置，确保下次启动按当前环境重新拉取模型目录。
+    static func clearProductCache(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        for url in productCacheURLs(home: home) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// 国际版多档上下文模型的默认档位解析（原逻辑优先取远端 defaultLength，如 300K）。
+    /// 把多档模型的默认档改为支持档位中的最大值（如 1M）；显式会话选择仍然优先。
+    static func maxContextDefaultPatched(_ source: String) -> String? {
+        let old = "if(isBudget(eA.contextWindow?.defaultLength))return eA.contextWindow.defaultLength;if(el.length>=2)return el[0];"
+        let new = "if(el.length>=2)return Math.max(...el);if(isBudget(eA.contextWindow?.defaultLength))return eA.contextWindow.defaultLength;"
+        guard source.contains(old), !source.contains(new) else { return nil }
+        return source.replacingOccurrences(of: old, with: new)
+    }
+
+    /// OpenIDEA 作为外部 ACP 宿主不读取 CLI 的 settings/env 上下文设置，
+    /// 默认档来自远端模型配置，因此直接修正 CLI 安装包里的默认档解析。
+    static func applyInternationalMaxContextDefault() {
+        let dist = FileManager.default.homeDirectoryForCurrentUser
+            .appending(path: "Library/Application Support/ai.l0ng.openidea/agents/cli/codebuddy")
+            .appending(path: "lib/node_modules/@tencent-ai/codebuddy-code/dist")
+        for name in ["codebuddy.js", "codebuddy-headless.js"] {
+            let url = dist.appending(path: name)
+            guard let source = try? String(contentsOf: url, encoding: .utf8),
+                  let patched = maxContextDefaultPatched(source) else { continue }
+            do {
+                try Data(patched.utf8).write(to: url, options: .atomic)
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: 0o644],
+                    ofItemAtPath: url.path
+                )
+            } catch {
+                continue
+            }
+        }
+    }
+
+    /// 写入登录态前先把 CLI 的环境缓存同步到账号所属版本，保证新会话走对应端点。
+    static func syncEnvironmentCache(
+        for edition: WorkBuddyEdition,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let fileURL = environmentCacheURL(home: home)
+        do {
+            try FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            let value = "\"\(environmentCacheValue(for: edition))\""
+            try Data(value.utf8).write(to: fileURL, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: fileURL.path
+            )
+        } catch {
+            throw BridgeError.writeFailed("同步 CodeBuddy 环境缓存失败：\(error.localizedDescription)")
+        }
     }
 
     /// 原子替换登录态文件并移除登出标记；CLI 监听目录，写入后会自动重载。
@@ -155,17 +291,24 @@ enum OpenIDEABridge {
             return try makeLocalSessionData(fileURL: URL(fileURLWithPath: path))
 
         case let .manual(token):
-            guard account.provider == .workbuddy else { throw BridgeError.unsupportedProvider }
+            guard let edition = account.provider.workBuddyEdition else {
+                throw BridgeError.unsupportedProvider
+            }
             let normalized = AccessToken.normalize(token)
-            guard AccessToken.isUsable(normalized, provider: .workbuddy) else {
+            guard AccessToken.isUsable(normalized, provider: account.provider) else {
                 throw BridgeError.missingToken
             }
-            let profile = await AuthReader.fetchProfile(token: normalized)
+            let profile = await AuthReader.fetchProfile(token: normalized, edition: edition)
                 ?? AuthReader.profileFromToken(normalized)
             guard let profile else {
                 throw BridgeError.invalidSession("无法解析账号信息")
             }
-            return try manualSessionData(token: normalized, profile: profile, name: account.name)
+            return try manualSessionData(
+                token: normalized,
+                profile: profile,
+                name: account.name,
+                edition: edition
+            )
         }
     }
 
@@ -214,16 +357,17 @@ enum OpenIDEABridge {
         return try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys])
     }
 
-    private static func manualSessionData(
+    static func manualSessionData(
         token: String,
         profile: AuthReader.Profile,
-        name: String
+        name: String,
+        edition: WorkBuddyEdition = .china
     ) throws -> Data {
         let claims = AuthReader.jwtClaims(token) ?? [:]
         let now = Date().timeIntervalSince1970
         let expiry = (claims["exp"] as? NSNumber)?.doubleValue
         let issuer = claims["iss"] as? String
-        let domain = issuer.flatMap { URL(string: $0)?.host } ?? "www.workbuddy.cn"
+        let domain = issuer.flatMap { URL(string: $0)?.host } ?? edition.host
 
         var account: [String: Any] = [
             "uid": profile.uid,

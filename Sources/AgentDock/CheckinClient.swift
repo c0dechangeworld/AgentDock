@@ -1,6 +1,6 @@
 import Foundation
 
-/// 直接对 www.workbuddy.cn 发起签到请求。
+/// 直接对 WorkBuddy（国内版 workbuddy.cn / 国际版 workbuddy.ai）发起签到请求。
 ///
 /// 鉴权形态按桌面端 5.12.3 复刻：
 /// - `POST {origin}/v2/billing/meter/checkin-activity-status`，空 body `{}`
@@ -57,10 +57,12 @@ struct CheckinClient {
     }
 
     let session: AuthReader.Session
+    let edition: WorkBuddyEdition
     var userAgent: String
 
-    init(session: AuthReader.Session) {
+    init(session: AuthReader.Session, edition: WorkBuddyEdition = .china) {
         self.session = session
+        self.edition = edition
         self.userAgent = ProcessInfo.processInfo.environment["WORKBUDDY_CLIENT_USER_AGENT"]
             ?? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
              + "(KHTML, like Gecko) workbuddy/5.12.3 Chrome/126.0.6478.234 "
@@ -69,7 +71,7 @@ struct CheckinClient {
 
     func fetchStatus() async throws -> CheckinStatus {
         let result: (payload: Response<StatusPayload>, status: Int) = try await post(
-            Endpoints.checkinStatus,
+            edition.checkinStatus,
             as: Response<StatusPayload>.self
         )
         if result.status == 401 { throw ClientError.unauthorized }
@@ -101,7 +103,7 @@ struct CheckinClient {
 
     /// 当前账号剩余/总额度。接口失败不应影响签到状态展示，由调用方用 `try?` 忽略。
     func fetchQuota() async throws -> CreditQuota {
-        let (data, status) = try await postRaw(Endpoints.resourceSummary)
+        let (data, status) = try await postRaw(edition.resourceSummary)
         if status == 401 { throw ClientError.unauthorized }
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
         guard let quota = Self.quota(from: data) else {
@@ -139,7 +141,7 @@ struct CheckinClient {
     /// 因此这里先看 body 的业务码，再看 HTTP 状态。
     func claim() async throws -> CheckinOutcome {
         let result: (payload: Response<EmptyPayload>, status: Int) = try await post(
-            Endpoints.dailyCheckin,
+            edition.dailyCheckin,
             as: Response<EmptyPayload>.self
         )
 
@@ -188,7 +190,7 @@ struct CheckinClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
-        request.setValue(Endpoints.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
+        request.setValue(edition.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let domain = session.domain, !domain.isEmpty {
             request.setValue(domain, forHTTPHeaderField: "X-Domain")
