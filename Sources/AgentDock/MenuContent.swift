@@ -4,6 +4,7 @@ struct MenuContent: View {
     @ObservedObject var store: CheckinStore
 
     @State private var showAddAccount = false
+    @State private var showLogs = false
     @State private var editingAccount: CheckinAccount?
     @State private var confirmRemove: CheckinAccount?
     /// 展开的账号卡片；多账号时默认只展开当前使用/第一个账号。
@@ -42,6 +43,9 @@ struct MenuContent: View {
         .sheet(item: $editingAccount) { account in
             EditAccountSheet(store: store, account: account)
         }
+        .sheet(isPresented: $showLogs) {
+            ExecutionLogSheet(store: store)
+        }
         .alert(
             "移除账号「\(confirmRemove?.name ?? "")」？",
             isPresented: Binding(
@@ -74,6 +78,13 @@ struct MenuContent: View {
             }
             Spacer()
             if store.isWorking { ProgressView().controlSize(.small) }
+            Button {
+                showLogs = true
+            } label: {
+                Label("日志", systemImage: "list.bullet.rectangle")
+            }
+            .buttonStyle(.link)
+            .help("查看登录、签到、刷新、切换等执行日志")
         }
     }
 
@@ -268,7 +279,11 @@ struct MenuContent: View {
         let collapsible = store.accounts.count > 1
 
         return Button {
-            toggleExpansion(account.id)
+            if collapsible {
+                toggleExpansion(account.id)
+            } else {
+                Task { await store.signInNow(account: account.id) }
+            }
         } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
@@ -292,6 +307,11 @@ struct MenuContent: View {
                             .help(account.provider == .qoder
                                   ? "OpenIDEA 的 Qoder CN 智能体当前使用该账号"
                                   : "OpenIDEA 的 CodeBuddy 当前使用该账号（\(account.provider.label)）")
+                    }
+                    if !collapsible {
+                        Text("点击签到")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 6)
                     if busy {
@@ -319,8 +339,8 @@ struct MenuContent: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!collapsible)
-        .help(collapsible ? (expanded ? "折叠账号详情" : "展开账号详情") : "签到账号")
+        .disabled(!collapsible && (busy || !account.isEnabled))
+        .help(collapsible ? (expanded ? "折叠账号详情" : "展开账号详情") : "点击签到")
     }
 
     /// 展开后的详情与操作。

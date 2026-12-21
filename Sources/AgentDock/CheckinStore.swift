@@ -58,6 +58,7 @@ final class CheckinStore: ObservableObject {
 
     @Published private(set) var accounts: [AccountRuntime] = []
     @Published private(set) var busyIDs: Set<UUID> = []
+    private var busyCounts: [UUID: Int] = [:]
     /// 账号配置读写、账号校验等非网络错误。
     @Published private(set) var configError: String?
     @Published private(set) var lastRunAt: Date?
@@ -70,6 +71,8 @@ final class CheckinStore: ObservableObject {
     @Published private(set) var openIDEAError: String?
     /// 切换成功后的提示（Qoder CN 首次切换需要刷新智能体列表）。
     @Published private(set) var openIDEAStatus: String?
+    /// 执行日志，新日志在前。
+    @Published private(set) var logEntries: [ExecutionLogEntry] = []
 
     @Published var autoEnabled: Bool = UserDefaults.standard.bool(forKey: Keys.autoEnabled) {
         didSet { UserDefaults.standard.set(autoEnabled, forKey: Keys.autoEnabled); reschedule() }
@@ -86,6 +89,12 @@ final class CheckinStore: ObservableObject {
     private var scheduledAt: Date?
     private let graceMinutes = 180
     private let fileStore: AccountFileStore
+    private let logStore: ExecutionLogFileStore
+    private let logWriteQueue = DispatchQueue(label: "cn.local.agentdock.execution-log")
+    private let accountWriteQueue = DispatchQueue(label: "cn.local.agentdock.accounts")
+    /// 串行化 OpenIDEA 切换，避免两个账号并发写同一份登录态文件。
+    private var switchTail: Task<Void, Never>?
+    private var persistGeneration = 0
 
     enum Keys {
         static let autoEnabled = "wb.autoEnabled"
@@ -94,16 +103,62 @@ final class CheckinStore: ObservableObject {
         static let lastRunDate = "wb.lastRunDate"
     }
 
-    init(fileStore: AccountFileStore = AccountFileStore()) {
+    init(
+        fileStore: AccountFileStore = AccountFileStore(),
+        logStore: ExecutionLogFileStore = ExecutionLogFileStore()
+    ) {
         self.fileStore = fileStore
+        self.logStore = logStore
         OpenIDEAQoderBridge.migrateLegacyIfNeeded()
         if let saved = UserDefaults.standard.object(forKey: Keys.lastRunDate) as? Date {
             lastRunAt = saved
         }
+        logEntries = logStore.load()
         loadAccounts()
         syncOpenIDEAActiveAccount()
         reschedule()
-        Task { await refreshAll() }
+        // 启动时的自动刷新不写入执行日志，避免每次启动刷屏。
+        Task { await refreshAll(recordLog: false) }
+    }
+
+    // MARK: - 执行日志
+
+    func recordLog(
+        kind: ExecutionLogKind,
+        account: CheckinAccount? = nil,
+        accountName: String? = nil,
+        provider: CheckinProvider? = nil,
+        success: Bool = true,
+        skipped: Bool = false,
+        message: String
+    ) {
+        let entry = ExecutionLogEntry(
+            kind: kind,
+            accountName: account?.name ?? accountName ?? "",
+            providerLabel: account?.provider.label ?? provider?.label,
+            success: success,
+            skipped: skipped,
+            message: message
+        )
+        logEntries.insert(entry, at: 0)
+        if logEntries.count > ExecutionLogFileStore.maxEntries {
+            logEntries = Array(logEntries.prefix(ExecutionLogFileStore.maxEntries))
+        }
+        persistLogs()
+    }
+
+    func clearLogs() {
+        logEntries = []
+        persistLogs()
+    }
+
+    private func persistLogs() {
+        // 快照后在后台串行写盘，避免批量签到/刷新时阻塞主线程。
+        let store = logStore
+        let snapshot = logEntries
+        logWriteQueue.async {
+            try? store.save(snapshot)
+        }
     }
 
     // MARK: - 派生状态
@@ -165,10 +220,17 @@ final class CheckinStore: ObservableObject {
             throw AccountError.localSessionUnavailable(error.localizedDescription)
         }
 
-        if let duplicate = accounts.first(where: {
-            $0.account.manualToken == session.token
-            || ($0.account.desktopPath == boundURL.standardizedFileURL.path
-                && $0.account.isLocal)
+        let normalizedToken = AccessToken.normalize(session.token)
+        let sessionUID = session.userId
+        if let duplicate = accounts.first(where: { runtime in
+            if let token = runtime.account.manualToken,
+               AccessToken.normalize(token) == normalizedToken { return true }
+            if runtime.account.desktopPath == boundURL.standardizedFileURL.path
+                && runtime.account.isLocal { return true }
+            if let sessionUID,
+               runtime.account.isLocal,
+               OpenIDEABridge.uid(for: runtime.account) == sessionUID { return true }
+            return false
         }) {
             throw AccountError.duplicate(name: duplicate.account.name)
         }
@@ -184,10 +246,18 @@ final class CheckinStore: ObservableObject {
         }
         var imported = 0
         for session in sessions {
-            guard !AccountPolicy.isDesktopFileTaken(session.source, existing: accounts.map(\.account)),
-                  !accounts.contains(where: { $0.account.manualToken == session.token }) else {
-                continue
+            let normalized = AccessToken.normalize(session.token)
+            let duplicate = accounts.contains { runtime in
+                if AccountPolicy.isDesktopFileTaken(session.source, existing: [runtime.account]) {
+                    return true
+                }
+                if let token = runtime.account.manualToken,
+                   AccessToken.normalize(token) == normalized { return true }
+                if let uid = session.userId, runtime.account.isLocal,
+                   OpenIDEABridge.uid(for: runtime.account) == uid { return true }
+                return false
             }
+            guard !duplicate else { continue }
             addLocalDesktopAccount(session: session, boundURL: session.source, name: "")
             imported += 1
         }
@@ -214,7 +284,13 @@ final class CheckinStore: ObservableObject {
         append(account, expiry: session.expiresAt)
     }
 
-    func addManualAccount(name: String, token: String, provider: CheckinProvider = .workbuddy) throws {
+    func addManualAccount(
+        name: String,
+        token: String,
+        provider: CheckinProvider = .workbuddy,
+        refreshToken: String? = nil,
+        refreshExpiresAt: Date? = nil
+    ) throws {
         // 未填备注名时从令牌里取用户名，避免落成「账号 N」。
         let preferred = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName: String
@@ -223,18 +299,30 @@ final class CheckinStore: ObservableObject {
         } else {
             resolvedName = preferred
         }
-        let (uniqueName, normalized) = try AccountPolicy.validateNewAccount(
-            name: resolvedName,
-            token: token,
-            provider: provider,
-            existing: accounts.map(\.account)
-        )
-        let account = CheckinAccount(
-            name: uniqueName,
-            provider: provider,
-            credential: .manual(token: normalized)
-        )
-        append(account, expiry: nil)
+        do {
+            let (uniqueName, normalized) = try AccountPolicy.validateNewAccount(
+                name: resolvedName,
+                token: token,
+                provider: provider,
+                existing: accounts.map(\.account)
+            )
+            let trimmedRefresh = refreshToken?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let account = CheckinAccount(
+                name: uniqueName,
+                provider: provider,
+                credential: .manual(token: normalized),
+                refreshToken: (trimmedRefresh?.isEmpty ?? true) ? nil : trimmedRefresh,
+                refreshExpiresAt: refreshExpiresAt
+            )
+            append(account, expiry: nil)
+            recordLog(kind: .login, account: account, success: true,
+                      message: "已添加账号「\(account.name)」")
+        } catch {
+            recordLog(kind: .login, accountName: resolvedName, provider: provider,
+                      success: false, message: "添加账号失败：\(error.localizedDescription)")
+            throw error
+        }
     }
 
     /// 重新绑定桌面端账号的认证文件；nil 表示改回自动选择。
@@ -243,7 +331,13 @@ final class CheckinStore: ObservableObject {
               accounts[index].account.isLocal else { return }
         accounts[index].account.credential = .localDesktop(path: fileURL?.standardizedFileURL.path)
         persist()
-        Task { await refresh(accountIDs: [id]) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.refresh(accountIDs: [id])
+            if self.accounts.first(where: { $0.id == id }).map({ self.isActiveInOpenIDEA($0.account) }) == true {
+                _ = self.scheduleSwitch(account: id)
+            }
+        }
     }
 
     /// 更新备注名与手动令牌（本机桌面端账号只允许改备注名）。
@@ -264,25 +358,74 @@ final class CheckinStore: ObservableObject {
                     excluding: id
                 )
             )
+            // 手动换了新令牌：旧的刷新令牌属于上一次登录，不能继续沿用。
+            updated.refreshToken = nil
+            updated.refreshExpiresAt = nil
         }
+        let wasActive = isActiveInOpenIDEA(account)
+        let tokenChanged = updated.credential != account.credential
         accounts[index].account = updated
         persist()
+        recordLog(kind: .account, account: updated, success: true,
+                  message: token != nil && !account.isLocal ? "更新账号信息与令牌" : "更新账号信息")
+        syncOpenIDEAActiveAccount()
+        if tokenChanged && wasActive {
+            _ = scheduleSwitch(account: id)
+        }
     }
 
     func setEnabled(_ enabled: Bool, for id: UUID) {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
+        let account = accounts[index].account
+        let wasActive = isActiveInOpenIDEA(account)
         accounts[index].account.isEnabled = enabled
         persist()
+        recordLog(kind: .account, account: accounts[index].account, success: true,
+                  message: enabled ? "启用账号" : "暂停账号")
+        if !enabled && wasActive {
+            stopUsingInOpenIDEA(account)
+        }
+    }
+
+    /// 停止 OpenIDEA 继续使用该账号：WorkBuddy 恢复备份/清除登录态，Qoder 清空 token。
+    private func stopUsingInOpenIDEA(_ account: CheckinAccount) {
+        if account.provider == .qoder {
+            OpenIDEAQoderBridge.clearToken()
+        } else {
+            OpenIDEABridge.deactivate()
+        }
+        syncOpenIDEAActiveAccount()
+        recordLog(kind: .accountSwitch, account: account, success: true,
+                  message: "已停止 OpenIDEA 使用该账号")
     }
 
     /// 把该账号设为 OpenIDEA 对应智能体的当前账号。
     /// WorkBuddy 写入 CodeBuddy 登录态；Qoder 写 token 文件并安装包装脚本。
     func useInOpenIDEA(account id: UUID) async {
-        guard let runtime = accounts.first(where: { $0.id == id }) else { return }
-        busyIDs.insert(id)
+        await scheduleSwitch(account: id)?.value
+    }
+
+    /// 同步标记忙碌并按发起顺序排队切换；返回任务便于调用方等待。
+    @discardableResult
+    private func scheduleSwitch(account id: UUID) -> Task<Void, Never>? {
+        guard accounts.contains(where: { $0.id == id }) else { return nil }
+        beginBusy(id)
+        let previous = switchTail
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self else { return }
+            defer { self.endBusy(id) }
+            guard let runtime = self.accounts.first(where: { $0.id == id }) else { return }
+            await self.performSwitch(runtime: runtime)
+        }
+        switchTail = task
+        return task
+    }
+
+    private func performSwitch(runtime: AccountRuntime) async {
+        let id = runtime.id
         openIDEAError = nil
         openIDEAStatus = nil
-        defer { busyIDs.remove(id) }
         do {
             switch runtime.account.provider {
             case .workbuddy, .workbuddyIntl:
@@ -308,6 +451,13 @@ final class CheckinStore: ObservableObject {
             }
         } catch {
             openIDEAError = error.localizedDescription
+        }
+        if let error = openIDEAError {
+            recordLog(kind: .accountSwitch, account: runtime.account, success: false,
+                      message: "切换失败：\(error)")
+        } else {
+            recordLog(kind: .accountSwitch, account: runtime.account, success: true,
+                      message: openIDEAStatus ?? "已切换为 OpenIDEA 当前账号")
         }
     }
 
@@ -353,15 +503,26 @@ final class CheckinStore: ObservableObject {
     }
 
     func removeAccount(id: UUID) {
-        if activeQoderAccountID == id { OpenIDEAQoderBridge.clearToken() }
+        let removed = accounts.first(where: { $0.id == id })?.account
+        let wasActive = removed.map(isActiveInOpenIDEA) ?? false
         accounts.removeAll { $0.id == id }
         persist()
-        syncOpenIDEAActiveAccount()
+        if wasActive, let removed {
+            stopUsingInOpenIDEA(removed)
+        } else {
+            syncOpenIDEAActiveAccount()
+        }
+        if let removed {
+            recordLog(kind: .account, account: removed, success: true, message: "移除账号")
+        }
     }
 
     private func append(_ account: CheckinAccount, expiry: Date?) {
         accounts.append(AccountRuntime(account: account, sessionExpiry: expiry))
         persist()
+        if account.isLocal {
+            recordLog(kind: .account, account: account, success: true, message: "导入本机桌面端登录态")
+        }
         Task { await refresh(accountIDs: [account.id]) }
     }
 
@@ -411,18 +572,64 @@ final class CheckinStore: ObservableObject {
     }
 
     private func persist() {
-        do {
-            try fileStore.save(accounts.map(\.account))
-            configError = nil
-        } catch {
-            configError = error.localizedDescription
+        let store = fileStore
+        let snapshot = accounts.map(\.account)
+        persistGeneration += 1
+        let generation = persistGeneration
+        accountWriteQueue.async { [weak self] in
+            do {
+                try store.save(snapshot)
+                Task { @MainActor in
+                    guard let self, self.persistGeneration == generation else { return }
+                    self.configError = nil
+                }
+            } catch {
+                let message = error.localizedDescription
+                Task { @MainActor in
+                    guard let self, self.persistGeneration == generation else { return }
+                    self.configError = message
+                }
+            }
+        }
+    }
+
+    private func beginBusy(_ id: UUID) {
+        busyCounts[id, default: 0] += 1
+        busyIDs.insert(id)
+    }
+
+    private func endBusy(_ id: UUID) {
+        let remaining = (busyCounts[id] ?? 1) - 1
+        if remaining <= 0 {
+            busyCounts[id] = nil
+            busyIDs.remove(id)
+        } else {
+            busyCounts[id] = remaining
+        }
+    }
+
+    /// 退出前同步落盘，避免后台写队列尚未执行导致最近日志/配置丢失。
+    func flushPendingWrites() {
+        let logStore = self.logStore
+        let logSnapshot = logEntries
+        logWriteQueue.sync {
+            try? logStore.save(logSnapshot)
+        }
+        let store = fileStore
+        let snapshot = accounts.map(\.account)
+        accountWriteQueue.sync {
+            try? store.save(snapshot)
         }
     }
 
     // MARK: - 网络动作
 
     func refreshAll() async {
-        await refresh(accountIDs: enabledIDs)
+        await refreshAll(recordLog: true)
+    }
+
+    private func refreshAll(recordLog: Bool) async {
+        await refresh(accountIDs: enabledIDs, recordLog: recordLog)
     }
 
     func signInAll() async {
@@ -430,7 +637,7 @@ final class CheckinStore: ObservableObject {
     }
 
     func refresh(account id: UUID) async {
-        await refresh(accountIDs: [id])
+        await refresh(accountIDs: [id], recordLog: true)
     }
 
     func signInNow(account id: UUID) async {
@@ -441,14 +648,14 @@ final class CheckinStore: ObservableObject {
         accounts.filter { $0.account.isEnabled }.map(\.id)
     }
 
-    private func refresh(accountIDs ids: [UUID]) async {
+    private func refresh(accountIDs ids: [UUID], recordLog: Bool = true) async {
         let targets = accounts
             .filter { ids.contains($0.id) && !busyIDs.contains($0.id) }
             .map(\.account)
         guard !targets.isEmpty else { return }
 
-        busyIDs.formUnion(targets.map(\.id))
-        defer { busyIDs.subtract(targets.map(\.id)) }
+        targets.forEach { beginBusy($0.id) }
+        defer { targets.forEach { endBusy($0.id) } }
 
         // 并行请求：每个账号一个任务，互不阻塞。
         await withTaskGroup(of: RunPayload.self) { group in
@@ -457,7 +664,19 @@ final class CheckinStore: ObservableObject {
             }
             for await payload in group {
                 apply(payload)
+                if recordLog { logRefresh(payload) }
             }
+        }
+    }
+
+    private func logRefresh(_ payload: RunPayload) {
+        guard let account = accounts.first(where: { $0.id == payload.id })?.account else { return }
+        if let error = payload.error {
+            recordLog(kind: .refresh, account: account, success: false,
+                      message: "刷新失败：\(error)")
+        } else {
+            recordLog(kind: .refresh, account: account, success: true,
+                      message: payload.status?.summary ?? "状态已刷新")
         }
     }
 
@@ -467,8 +686,8 @@ final class CheckinStore: ObservableObject {
             .map(\.account)
         guard !targets.isEmpty else { return }
 
-        busyIDs.formUnion(targets.map(\.id))
-        defer { busyIDs.subtract(targets.map(\.id)) }
+        targets.forEach { beginBusy($0.id) }
+        defer { targets.forEach { endBusy($0.id) } }
 
         await withTaskGroup(of: RunPayload.self) { group in
             for account in targets {
@@ -477,9 +696,37 @@ final class CheckinStore: ObservableObject {
             for await payload in group {
                 apply(payload)
                 markRan(payload.id)
+                logSignIn(payload)
             }
         }
         persist()
+    }
+
+    private func logSignIn(_ payload: RunPayload) {
+        guard let account = accounts.first(where: { $0.id == payload.id })?.account else { return }
+        if let error = payload.error {
+            recordLog(kind: .checkin, account: account, success: false,
+                      message: "签到失败：\(error)")
+            return
+        }
+        guard let outcome = payload.outcome else {
+            recordLog(kind: .checkin, account: account, success: false,
+                      message: "签到未返回结果")
+            return
+        }
+        let success: Bool
+        var skipped = false
+        switch outcome {
+        case .unknown, .riskBlocked:
+            success = false
+        case .notEligible, .eventEnded, .alreadyClaimed:
+            success = true
+            skipped = true
+        case .claimed:
+            success = true
+        }
+        recordLog(kind: .checkin, account: account, success: success,
+                  skipped: skipped, message: outcome.summary)
     }
 
     private func apply(_ payload: RunPayload) {
@@ -526,7 +773,8 @@ final class CheckinStore: ObservableObject {
             return AuthReader.Session(
                 token: normalized,
                 source: source,
-                expiresAt: AuthReader.tokenExpiry(normalized)
+                expiresAt: AuthReader.tokenExpiry(normalized),
+                refreshToken: account.refreshToken
             )
         }
     }
@@ -569,18 +817,37 @@ final class CheckinStore: ObservableObject {
                 return RunPayload(
                     id: account.id,
                     status: status,
-                    outcome: outcome,
+                    outcome: Self.enrichClaimOutcome(outcome, with: status),
                     expiry: session.expiresAt
                 )
             case .qoder:
                 var client = QoderClient(token: try resolveQoderToken(for: account))
                 let outcome = try await client.claim()
                 let status = try? await client.fetchStatus()
-                return RunPayload(id: account.id, status: status, outcome: outcome, expiry: nil)
+                return RunPayload(
+                    id: account.id,
+                    status: status,
+                    outcome: Self.enrichClaimOutcome(outcome, with: status),
+                    expiry: nil
+                )
             }
         } catch {
             return RunPayload(id: account.id, error: error.localizedDescription)
         }
+    }
+
+    /// 签到接口未返回积分/连续天数时，用签到后回读的状态补齐，避免日志显示 +0 积分。
+    private nonisolated static func enrichClaimOutcome(
+        _ outcome: CheckinOutcome,
+        with status: CheckinStatus?
+    ) -> CheckinOutcome {
+        guard case let .claimed(credit, streakDays, isStreakDay) = outcome,
+              let status else { return outcome }
+        return .claimed(
+            credit: credit > 0 ? credit : status.todayCredit,
+            streakDays: streakDays > 0 ? streakDays : status.streakDays,
+            isStreakDay: isStreakDay || status.isStreakDay
+        )
     }
 
     // MARK: - 定时
@@ -623,14 +890,25 @@ final class CheckinStore: ObservableObject {
 
         // 先取每个账号的状态，按策略判定是否真的需要签到，避免重复请求打卡接口。
         await refresh(accountIDs: targets)
-        let ready = accounts
-            .filter { $0.account.isEnabled }
+        let enabled = accounts.filter { $0.account.isEnabled }
+        let ready = enabled
             .filter { runtime in
-                guard let status = runtime.status else { return false }
+                guard runtime.error == nil, let status = runtime.status else { return false }
                 return SchedulerPolicy.decide(status: status) == .proceed
             }
             .map(\.id)
-        guard !ready.isEmpty else { return }
+        guard !ready.isEmpty else {
+            let failed = enabled.filter { $0.status == nil || $0.error != nil }
+            if !failed.isEmpty {
+                recordLog(kind: .checkin, success: false,
+                          message: "定时签到：\(failed.count) 个账号状态刷新失败，未执行签到")
+            } else {
+                recordLog(kind: .checkin, success: true,
+                          message: "定时签到：没有需要签到的账号（已签到或活动未开启）")
+            }
+            return
+        }
+        recordLog(kind: .checkin, success: true, message: "定时签到：开始处理 \(ready.count) 个账号")
         await signIn(accountIDs: ready)
     }
 }

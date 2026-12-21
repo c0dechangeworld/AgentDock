@@ -67,6 +67,7 @@ enum OpenIDEAQoderBridge {
     static func migrateLegacyIfNeeded() {
         let fm = FileManager.default
         let legacyToken = legacySupportDirectory.appending(path: "qoder-active-token")
+        var migratedLegacy = false
         if !fm.fileExists(atPath: tokenFileURL.path),
            fm.fileExists(atPath: legacyToken.path) {
             try? fm.createDirectory(
@@ -79,13 +80,14 @@ enum OpenIDEAQoderBridge {
                 [.posixPermissions: 0o600],
                 ofItemAtPath: tokenFileURL.path
             )
+            migratedLegacy = true
         }
 
-        // 只刷新我们自己写过的配置；用户的 qodercn.toml 等到真正切换账号时再备份并覆盖。
+        // 只刷新我们自己写过的配置；用户手动改过的 qodercn.toml 不再自动覆盖。
         let existing = try? String(contentsOf: agentConfigURL, encoding: .utf8)
         let managed = existing?.contains("Managed by AgentDock") == true
             || existing?.contains("Managed by WorkBuddyBar") == true
-        if managed || fm.fileExists(atPath: tokenFileURL.path) {
+        if managed || migratedLegacy {
             try? installIntegration()
         }
     }

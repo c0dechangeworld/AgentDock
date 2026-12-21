@@ -39,6 +39,76 @@ enum WorkBuddyEdition: String, Sendable {
     var accounts: URL {
         origin.appending(path: "/console/accounts")
     }
+
+    /// 官方「插件登录」握手：取一次性的登录 state 与登录页地址。
+    ///
+    /// 桌面端与 CodeBuddy CLI 都走这条链路：
+    /// 1. `POST {origin}/v2/plugin/auth/state?platform=CLI` → `{state, authUrl}`
+    /// 2. 登录页 `authUrl` 带 `platform=CLI&state=<state>`，命中登录页的 PluginService；
+    ///    登录成功后页面 `POST /console/login/enterprise?state=<state>` 绑定登录结果。
+    /// 3. 客户端 `GET {origin}/v2/plugin/auth/token?state=<state>` 轮询取回登录态
+    ///    （未完成时业务码 11217 `login ing...`）。
+    var pluginAuthState: URL {
+        origin.appending(path: "/v2/plugin/auth/state")
+    }
+
+    func pluginAuthTokenURL(state: String) -> URL {
+        var components = URLComponents(
+            url: origin.appending(path: "/v2/plugin/auth/token"),
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = [URLQueryItem(name: "state", value: state)]
+        return components?.url ?? origin.appending(path: "/v2/plugin/auth/token")
+    }
+
+    /// 登录页 `platform` 参数：CLI 会命中登录页的 PluginService（与 CodeBuddy CLI 一致）。
+    /// 旧的 `platform=agents&state=0` Web 控制台登录得到的会话，被 CLI 使用会被判为失效。
+    var pluginLoginPlatform: String { "CLI" }
+
+    // MARK: - 桌面端客户端指纹（签到用）
+
+    /// 桌面端安装包名：用来读本机客户端版本（官方 `WorkBuddy/<version>` UA）
+    /// 以及应用内自带的 Turing SDK（`X-Device-Token`）。
+    var desktopAppName: String {
+        switch self {
+        case .china: return "WorkBuddy.app"
+        case .international: return "WorkBuddy AI.app"
+        }
+    }
+
+    /// 桌面端 product config 里的 Turing 风控 channel（`config.turingSdk.channelId`）。
+    /// 国内版 `WorkBuddy.app`：109144；国际版 `WorkBuddy AI.app`：400111。
+    var turingChannelID: Int {
+        switch self {
+        case .china: return 109144
+        case .international: return 400111
+        }
+    }
+
+    /// Turing `configure(channelId, productName, productVersion, ...)` 里的 productName
+    /// （对应 product config 的 `applicationName`）。
+    var turingProductName: String {
+        switch self {
+        case .china: return "WorkBuddy"
+        case .international: return "workbuddy-ai"
+        }
+    }
+
+    /// 国际版 Turing 走海外服务（product config `config.turingSdk.tmfServerUrl`）。
+    var turingTMFServerURL: String? {
+        switch self {
+        case .china: return nil
+        case .international: return "https://www.turingfraud.net"
+        }
+    }
+
+    /// 未安装桌面端时官方 UA 的版本回退值。
+    var fallbackClientVersion: String {
+        switch self {
+        case .china: return "5.13.1"
+        case .international: return "5.12.5"
+        }
+    }
     /// 个人额度汇总（剩余/总额度）；桌面端同样使用该路径，不带 /v2 前缀。
     var resourceSummary: URL {
         origin.appending(path: "/billing/meter/get-user-resource-summary")
@@ -62,6 +132,11 @@ enum CheckinBizCode: Int {
     case notEligibleV2      = 10002  // 不在活动范围（接口直出 body 码）
     case eventEndedV2       = 10003  // 活动已结束（接口直出 body 码）
 
+    /// 签到被风控拦截：HTTP 403 + `code=11140`
+    /// （国际版文案 "This check-in was blocked for security reasons. Please try again later."，
+    /// 客户端错误码表把它归为「账号存在异常行为，已被限制使用」）。
+    case riskBlocked        = 11140
+
     /// 归一化到结果，屏蔽两套码面的差异。
     var outcome: CheckinOutcome {
         switch self {
@@ -71,6 +146,8 @@ enum CheckinBizCode: Int {
             return .notEligible
         case .eventEnded, .eventEndedV2:
             return .eventEnded
+        case .riskBlocked:
+            return .riskBlocked
         }
     }
 }
@@ -80,6 +157,8 @@ enum CheckinOutcome: Equatable, Sendable {
     case alreadyClaimed
     case notEligible
     case eventEnded
+    /// 账号被风控限制（code 11140），客户端无法自解，只能申诉或等待。
+    case riskBlocked
     case unknown(code: Int, message: String)
 
     var summary: String {
@@ -89,6 +168,7 @@ enum CheckinOutcome: Equatable, Sendable {
         case .alreadyClaimed: return "今天已签到"
         case .notEligible:    return "当前账号不在活动范围"
         case .eventEnded:     return "活动已结束"
+        case .riskBlocked:    return "签到被风控限制（账号存在异常行为，请在 WorkBuddy 客户端内提交反馈申诉）"
         case let .unknown(code, msg): return "签到失败 code=\(code) \(msg)"
         }
     }

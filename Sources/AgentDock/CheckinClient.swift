@@ -36,6 +36,30 @@ struct CheckinClient {
 
     struct EmptyPayload: Decodable {}
 
+    /// 签到接口的明细字段；实测可能在顶层，也可能包在 `data` 里，两种都兼容。
+    struct ClaimPayload: Decodable {
+        var credit: Int?
+        var streakDays: Int?
+        var isStreakDay: Bool?
+
+        private enum CodingKeys: String, CodingKey {
+            case credit
+            case streakDays = "streak_days"
+            case streakDaysCamel = "streakDays"
+            case isStreakDay = "is_streak_day"
+            case isStreakDayCamel = "isStreakDay"
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            credit = try c.decodeIfPresent(Int.self, forKey: .credit)
+            streakDays = try c.decodeIfPresent(Int.self, forKey: .streakDays)
+                ?? c.decodeIfPresent(Int.self, forKey: .streakDaysCamel)
+            isStreakDay = try c.decodeIfPresent(Bool.self, forKey: .isStreakDay)
+                ?? c.decodeIfPresent(Bool.self, forKey: .isStreakDayCamel)
+        }
+    }
+
     enum ClientError: LocalizedError {
         case unauthorized
         case http(Int)
@@ -64,9 +88,12 @@ struct CheckinClient {
         self.session = session
         self.edition = edition
         self.userAgent = ProcessInfo.processInfo.environment["WORKBUDDY_CLIENT_USER_AGENT"]
-            ?? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-             + "(KHTML, like Gecko) workbuddy/5.12.3 Chrome/126.0.6478.234 "
-             + "Electron/31.7.7 Safari/537.36"
+            ?? (edition == .international
+                // 国际版签到风控要求与桌面端一致的品牌 UA（`WorkBuddy/<version>`）。
+                ? WorkBuddyClientFingerprint.userAgent(for: edition)
+                : "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                  + "(KHTML, like Gecko) workbuddy/5.12.3 Chrome/126.0.6478.234 "
+                  + "Electron/31.7.7 Safari/537.36")
     }
 
     func fetchStatus() async throws -> CheckinStatus {
@@ -140,9 +167,9 @@ struct CheckinClient {
     /// 业务码可能出现在非 2xx 响应里（实测「今天已签到」是 HTTP 400 + `code=10001`），
     /// 因此这里先看 body 的业务码，再看 HTTP 状态。
     func claim() async throws -> CheckinOutcome {
-        let result: (payload: Response<EmptyPayload>, status: Int) = try await post(
+        let result: (payload: Response<ClaimPayload>, status: Int) = try await post(
             edition.dailyCheckin,
-            as: Response<EmptyPayload>.self
+            as: Response<ClaimPayload>.self
         )
 
         if result.status == 401 { throw ClientError.unauthorized }
@@ -158,10 +185,11 @@ struct CheckinClient {
             throw ClientError.http(result.status)
         }
 
+        let detail = result.payload.data
         return .claimed(
-            credit: result.payload.credit ?? 0,
-            streakDays: result.payload.streak_days ?? 0,
-            isStreakDay: result.payload.is_streak_day ?? false
+            credit: detail?.credit ?? result.payload.credit ?? 0,
+            streakDays: detail?.streakDays ?? result.payload.streak_days ?? 0,
+            isStreakDay: detail?.isStreakDay ?? result.payload.is_streak_day ?? false
         )
     }
 
@@ -190,6 +218,16 @@ struct CheckinClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(session.token)", forHTTPHeaderField: "Authorization")
+        if let subject = session.userId ?? AuthReader.jwtClaims(session.token)?["sub"] as? String,
+           !subject.isEmpty {
+            // 官方桌面端 `AuthenticationManager.buildAuthHeaders` 固定带 X-User-Id。
+            request.setValue(subject, forHTTPHeaderField: "X-User-Id")
+        }
+        if edition == .international,
+           let deviceToken = WorkBuddyClientFingerprint.deviceToken(for: edition) {
+            // 国际版签到走 Turing 风控：桌面端 `getCheckinRequestHeaders` 注入设备令牌。
+            request.setValue(deviceToken, forHTTPHeaderField: "X-Device-Token")
+        }
         request.setValue(edition.origin.absoluteString + "/", forHTTPHeaderField: "Referer")
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let domain = session.domain, !domain.isEmpty {

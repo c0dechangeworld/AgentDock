@@ -57,29 +57,49 @@ enum OpenIDEABridge {
         return uid
     }
 
-    /// 账号的 uid：手动账号取自 JWT sub，桌面端账号取自绑定文件。
+    /// 桌面端账号的认证文件：指定路径优先；`nil` 表示按优先级自动选择（与签到口径一致）。
+    static func desktopAuthURL(for account: CheckinAccount) -> URL? {
+        switch account.credential {
+        case .manual:
+            return nil
+        case let .localDesktop(path):
+            if let path { return URL(fileURLWithPath: path) }
+            return try? AuthReader().read().source
+        }
+    }
+
+    /// 账号的 uid：手动账号取自 JWT sub，桌面端账号取自绑定文件（或自动选中的文件）。
     static func uid(for account: CheckinAccount) -> String? {
         switch account.credential {
         case let .manual(token):
             return AuthReader.jwtClaims(AccessToken.normalize(token))?["sub"] as? String
         case let .localDesktop(path):
-            guard let path,
-                  let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let dict = root["account"] as? [String: Any],
-                  let uid = dict["uid"] as? String else { return nil }
-            return uid
+            if let path { return uid(fromFile: URL(fileURLWithPath: path)) }
+            guard let session = try? AuthReader().read() else { return nil }
+            if let userId = session.userId, !userId.isEmpty { return userId }
+            return uid(fromFile: session.source)
         }
     }
 
-    /// 账号当前可投递的访问令牌：桌面端账号读取绑定文件，手动账号用保存的令牌。
+    private static func uid(fromFile url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dict = root["account"] as? [String: Any],
+              let uid = dict["uid"] as? String else { return nil }
+        return uid
+    }
+
+    /// 账号当前可投递的访问令牌：桌面端账号读取绑定文件（或自动选中文件），手动账号用保存的令牌。
     static func token(for account: CheckinAccount) -> String? {
         switch account.credential {
         case let .manual(token):
             return AccessToken.normalize(token)
         case let .localDesktop(path):
-            guard let path else { return nil }
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+            if path == nil, let session = try? AuthReader().read() {
+                return AccessToken.normalize(session.token)
+            }
+            guard let url = desktopAuthURL(for: account),
+                  let data = try? Data(contentsOf: url),
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let auth = root["auth"] as? [String: Any],
                   let token = auth["accessToken"] as? String,
@@ -98,6 +118,8 @@ enum OpenIDEABridge {
             try syncEnvironmentCache(for: edition)
             if edition == .international {
                 applyInternationalMaxContextDefault()
+            } else {
+                revertInternationalMaxContextDefault()
             }
         }
         try write(data, to: authFileURL)
@@ -184,26 +206,94 @@ enum OpenIDEABridge {
         return source.replacingOccurrences(of: old, with: new)
     }
 
+    /// 切回国内版时还原上面的补丁，避免国内版也被改成最大上下文默认档。
+    static func maxContextDefaultReverted(_ source: String) -> String? {
+        let old = "if(isBudget(eA.contextWindow?.defaultLength))return eA.contextWindow.defaultLength;if(el.length>=2)return el[0];"
+        let new = "if(el.length>=2)return Math.max(...el);if(isBudget(eA.contextWindow?.defaultLength))return eA.contextWindow.defaultLength;"
+        guard source.contains(new), !source.contains(old) else { return nil }
+        return source.replacingOccurrences(of: new, with: old)
+    }
+
     /// OpenIDEA 作为外部 ACP 宿主不读取 CLI 的 settings/env 上下文设置，
     /// 默认档来自远端模型配置，因此直接修正 CLI 安装包里的默认档解析。
     static func applyInternationalMaxContextDefault() {
+        patchContextDefault(forward: true)
+    }
+
+    /// 切回国内版时撤销国际版补丁。
+    static func revertInternationalMaxContextDefault() {
+        patchContextDefault(forward: false)
+    }
+
+    private static func patchContextDefault(forward: Bool) {
         let dist = FileManager.default.homeDirectoryForCurrentUser
             .appending(path: "Library/Application Support/ai.l0ng.openidea/agents/cli/codebuddy")
             .appending(path: "lib/node_modules/@tencent-ai/codebuddy-code/dist")
+        let fm = FileManager.default
         for name in ["codebuddy.js", "codebuddy-headless.js"] {
             let url = dist.appending(path: name)
-            guard let source = try? String(contentsOf: url, encoding: .utf8),
-                  let patched = maxContextDefaultPatched(source) else { continue }
-            do {
-                try Data(patched.utf8).write(to: url, options: .atomic)
-                try? FileManager.default.setAttributes(
-                    [.posixPermissions: 0o644],
-                    ofItemAtPath: url.path
-                )
-            } catch {
-                continue
+            guard let source = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let backup = URL(fileURLWithPath: url.path + ".agentdock-orig")
+            if forward {
+                guard let patched = maxContextDefaultPatched(source) else { continue }
+                // 首次打补丁前保留原始文件，切回国内版时按原样还原。
+                if !fm.fileExists(atPath: backup.path) {
+                    try? fm.copyItem(at: url, to: backup)
+                    try? fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: backup.path)
+                }
+                writeCLIFile(patched, to: url)
+            } else {
+                // 优先用备份精确还原；备份不存在或已被 CLI 更新覆盖时退回字符串逆向还原。
+                if let original = try? String(contentsOf: backup, encoding: .utf8),
+                   maxContextDefaultPatched(original) == source {
+                    writeCLIFile(original, to: url)
+                    try? fm.removeItem(at: backup)
+                } else if let reverted = maxContextDefaultReverted(source) {
+                    writeCLIFile(reverted, to: url)
+                }
             }
         }
+    }
+
+    private static func writeCLIFile(_ text: String, to url: URL) {
+        do {
+            try Data(text.utf8).write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o644],
+                ofItemAtPath: url.path
+            )
+        } catch {
+            // 写失败不影响切换主流程，下次切换会重试。
+        }
+    }
+
+    /// 停止使用当前 CodeBuddy 登录态：优先恢复首次切换前的备份，没有备份则移除。
+    static func deactivate() {
+        let fm = FileManager.default
+        let backups = [
+            URL(fileURLWithPath: authFileURL.path + ".agentdock-orig"),
+            URL(fileURLWithPath: authFileURL.path + ".workbuddybar-orig")
+        ]
+        if let backup = backups.first(where: { fm.fileExists(atPath: $0.path) }),
+           let data = try? Data(contentsOf: backup) {
+            try? write(data, to: authFileURL)
+            // 恢复出的备份可能属于另一个发行版，同步 CLI 环境缓存避免 401。
+            if let edition = edition(from: data) {
+                try? syncEnvironmentCache(for: edition)
+            }
+        } else if fm.fileExists(atPath: authFileURL.path) {
+            try? fm.removeItem(at: authFileURL)
+        }
+        clearProductCache()
+    }
+
+    private static func edition(from data: Data) -> WorkBuddyEdition? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let auth = root["auth"] as? [String: Any],
+              let domain = auth["domain"] as? String, !domain.isEmpty else { return nil }
+        return domain.contains("workbuddy.ai") || domain.contains("codebuddy.ai")
+            ? .international
+            : .china
     }
 
     /// 写入登录态前先把 CLI 的环境缓存同步到账号所属版本，保证新会话走对应端点。
@@ -286,9 +376,9 @@ enum OpenIDEABridge {
     /// 生成官方登录态结构，保留桌面端文件里的刷新令牌等字段。
     static func sessionData(for account: CheckinAccount) async throws -> Data {
         switch account.credential {
-        case let .localDesktop(path):
-            guard let path else { throw BridgeError.missingToken }
-            return try makeLocalSessionData(fileURL: URL(fileURLWithPath: path))
+        case .localDesktop:
+            guard let url = desktopAuthURL(for: account) else { throw BridgeError.missingToken }
+            return try makeLocalSessionData(fileURL: url)
 
         case let .manual(token):
             guard let edition = account.provider.workBuddyEdition else {
@@ -307,7 +397,9 @@ enum OpenIDEABridge {
                 token: normalized,
                 profile: profile,
                 name: account.name,
-                edition: edition
+                edition: edition,
+                refreshToken: account.refreshToken,
+                refreshExpiresAt: account.refreshExpiresAt
             )
         }
     }
@@ -361,7 +453,9 @@ enum OpenIDEABridge {
         token: String,
         profile: AuthReader.Profile,
         name: String,
-        edition: WorkBuddyEdition = .china
+        edition: WorkBuddyEdition = .china,
+        refreshToken: String? = nil,
+        refreshExpiresAt: Date? = nil
     ) throws -> Data {
         let claims = AuthReader.jwtClaims(token) ?? [:]
         let now = Date().timeIntervalSince1970
@@ -388,10 +482,13 @@ enum OpenIDEABridge {
         put("oneidAccountId", profile.oneidAccountId)
         put("accountType", profile.accountType)
 
+        let normalizedRefresh = refreshToken?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRefresh = !(normalizedRefresh?.isEmpty ?? true)
         var auth: [String: Any] = [
             "accessToken": token,
             "tokenType": "Bearer",
-            "refreshToken": "",
+            "refreshToken": hasRefresh ? normalizedRefresh! : "",
             "refreshExpiresIn": 0,
             "domain": domain,
             "lastRefreshTime": Int(now * 1000),
@@ -399,6 +496,10 @@ enum OpenIDEABridge {
         if let expiry, expiry > 0 {
             auth["expiresAt"] = Int(expiry * 1000)
             auth["expiresIn"] = max(0, Int(expiry - now))
+        }
+        if hasRefresh, let refreshExpiresAt {
+            auth["refreshExpiresAt"] = Int(refreshExpiresAt.timeIntervalSince1970 * 1000)
+            auth["refreshExpiresIn"] = max(0, Int(refreshExpiresAt.timeIntervalSinceNow))
         }
 
         let root: [String: Any] = [

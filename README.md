@@ -17,6 +17,7 @@ AgentDock 统一管理 WorkBuddy（国内版 / 国际版）与 Qoder CN 账号�
   - CodeBuddy：写入 CodeBuddy CLI 登录态，运行中的 CLI 自动重载，新对话使用新账号与模型。
   - Qoder CN：通过包装脚本注入 `QODERCN_PERSONAL_ACCESS_TOKEN`，新任务使用新账号与模型。
 - **菜单栏状态**：三个连接节点；全部启用账号签到后变为实心。
+- **执行日志**：记录登录、签到、刷新、OpenIDEA 切换与账号管理操作；按类型筛选、可清空，只保存在本机（不含令牌 / Cookie）。
 - **本地优先**：无云端服务、无第三方依赖，账号数据不离开本机。
 
 ## 系统要求
@@ -110,6 +111,13 @@ Qoder 签到依赖本机 Qoder CN 客户端的设备身份；请先安装并登�
 Qoder CLICN 只从 `QODERCN_PERSONAL_ACCESS_TOKEN` 读取 PAT，包装脚本会在启动时注入当前账号。首次切换后，请在 OpenIDEA 智能体列表刷新一次（或重启 OpenIDEA）；之后新开 Qoder CN 任务即使用新账号与模型。已运行的任务保持原进程。
 
 WorkBuddy 与 Qoder 的当前账号相互独立：绿色「OpenIDEA」表示 CodeBuddy 使用中，绿色「Qoder CN」表示 Qoder 智能体使用中。
+
+## 执行日志
+
+- 菜单栏面板右上角点「日志」查看。
+- 记录登录、签到、刷新、OpenIDEA 切换、账号增删改/启停等操作及失败原因；支持按分类筛选。
+- 日志保存在 `~/Library/Application Support/AgentDock/execution-log.json`（权限 0600），最多保留最近 300 条；不记录令牌、Cookie 等敏感信息。
+- 日志文件损坏时会另存为 `execution-log.json.corrupt-<时间戳>` 备份。
 
 ## 自动签到
 

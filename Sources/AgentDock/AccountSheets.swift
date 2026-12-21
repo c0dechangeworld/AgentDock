@@ -16,6 +16,8 @@ struct AddAccountSheet: View {
     @State private var loginController: LoginWindowController?
     /// 登录成功后暂存的令牌与平台；用户名回填到备注名，确认后点「添加」落盘。
     @State private var pendingToken: String?
+    @State private var pendingRefreshToken: String?
+    @State private var pendingRefreshExpiresAt: Date?
     @State private var pendingProvider: CheckinProvider?
 
     var body: some View {
@@ -30,6 +32,8 @@ struct AddAccountSheet: View {
             .disabled(loginController != nil)
             .onChange(of: provider) { _ in
                 pendingToken = nil
+                pendingRefreshToken = nil
+                pendingRefreshExpiresAt = nil
                 pendingProvider = nil
                 loginStatus = nil
                 error = nil
@@ -113,27 +117,38 @@ struct AddAccountSheet: View {
 
     // MARK: - 登录添加
 
-    /// 在 App 内打开登录窗口；官方页面完成登录后，直接取它的访问令牌。
+    /// 在 App 内打开登录窗口；官方登录页完成插件登录握手后，原生侧拿回完整登录态。
     private func startLoginAdd() {
         error = nil
         pendingToken = nil
+        pendingRefreshToken = nil
+        pendingRefreshExpiresAt = nil
         pendingProvider = nil
         let loginProvider = provider
         let controller = LoginWindowController(edition: loginProvider.workBuddyEdition ?? .china)
         loginController = controller
         loginStatus = "正在打开登录窗口…"
+        store.recordLog(kind: .login, provider: loginProvider, success: true,
+                        message: "开始登录（\(loginProvider.label)）")
 
-        controller.onToken = { token in
+        controller.onToken = { payload in
             self.loginStatus = "登录成功，正在获取账号信息…"
             Task { @MainActor in
-                await self.finishLogin(token: token, provider: loginProvider)
+                await self.finishLogin(payload: payload, provider: loginProvider)
             }
         }
         controller.onCancel = {
             self.loginController = nil
             if self.loginStatus?.contains("正在") == true {
                 self.loginStatus = "已取消登录"
+                self.store.recordLog(kind: .login, provider: loginProvider, success: false,
+                                     message: "已取消登录")
             }
+        }
+        controller.onFailure = { reason in
+            self.loginStatus = "登录失败：\(reason)"
+            self.store.recordLog(kind: .login, provider: loginProvider, success: false,
+                                 message: "登录失败：\(reason)")
         }
         controller.show()
         loginStatus = "请在登录窗口完成登录…"
@@ -142,12 +157,16 @@ struct AddAccountSheet: View {
     /// 登录成功后先把用户名回填到备注名，确认后再由 `add()` 落盘。
     /// 优先用 `/console/accounts` 的昵称/手机号，失败时退回 JWT 声明。
     @MainActor
-    private func finishLogin(token: String, provider loginProvider: CheckinProvider) async {
+    private func finishLogin(payload: PluginAuthClient.TokenPayload,
+                             provider loginProvider: CheckinProvider) async {
         loginController = nil
-        pendingToken = token
+        pendingToken = payload.accessToken
+        pendingRefreshToken = payload.refreshToken
+        pendingRefreshExpiresAt = payload.refreshExpiresAt
         pendingProvider = loginProvider
 
         let edition = loginProvider.workBuddyEdition ?? .china
+        let token = payload.accessToken
         let display = await AuthReader.fetchProfileName(token: token, edition: edition)
             ?? AuthReader.displayName(fromToken: token)
         if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let display {
@@ -158,6 +177,9 @@ struct AddAccountSheet: View {
         } else {
             loginStatus = "已获取登录态，请填写备注名后点击「添加」"
         }
+        store.recordLog(kind: .login, accountName: display ?? name, provider: loginProvider,
+                        success: true,
+                        message: display.map { "登录成功：\($0)" } ?? "登录成功，已获取登录态")
     }
 
     private func add() {
@@ -169,7 +191,13 @@ struct AddAccountSheet: View {
                     startLoginAdd()
                     return
                 }
-                try store.addManualAccount(name: name, token: token, provider: provider)
+                try store.addManualAccount(
+                    name: name,
+                    token: token,
+                    provider: provider,
+                    refreshToken: pendingRefreshToken,
+                    refreshExpiresAt: pendingRefreshExpiresAt
+                )
             }
             dismiss()
         } catch {

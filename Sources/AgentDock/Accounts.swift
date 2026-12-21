@@ -105,6 +105,11 @@ struct CheckinAccount: Identifiable, Codable, Equatable, Sendable {
     var isEnabled: Bool
     var createdAt: Date
     var lastRunAt: Date?
+    /// 官方插件登录握手返回的刷新令牌；旧账号/手动粘贴的令牌为 nil。
+    /// 切给 OpenIDEA 时一并写入登录态文件，CodeBuddy CLI 才能走官方刷新链路。
+    var refreshToken: String?
+    /// 刷新令牌到期时间（来自登录握手的 refreshExpiresIn）。
+    var refreshExpiresAt: Date?
 
     init(
         id: UUID = UUID(),
@@ -113,7 +118,9 @@ struct CheckinAccount: Identifiable, Codable, Equatable, Sendable {
         credential: Credential,
         isEnabled: Bool = true,
         createdAt: Date = Date(),
-        lastRunAt: Date? = nil
+        lastRunAt: Date? = nil,
+        refreshToken: String? = nil,
+        refreshExpiresAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -122,10 +129,13 @@ struct CheckinAccount: Identifiable, Codable, Equatable, Sendable {
         self.isEnabled = isEnabled
         self.createdAt = createdAt
         self.lastRunAt = lastRunAt
+        self.refreshToken = refreshToken
+        self.refreshExpiresAt = refreshExpiresAt
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, name, provider, credential, isEnabled, createdAt, lastRunAt
+        case refreshToken, refreshExpiresAt
     }
 
     init(from decoder: Decoder) throws {
@@ -137,6 +147,8 @@ struct CheckinAccount: Identifiable, Codable, Equatable, Sendable {
         isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
         createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
         lastRunAt = try container.decodeIfPresent(Date.self, forKey: .lastRunAt)
+        refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+        refreshExpiresAt = try container.decodeIfPresent(Date.self, forKey: .refreshExpiresAt)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -148,6 +160,8 @@ struct CheckinAccount: Identifiable, Codable, Equatable, Sendable {
         try container.encode(isEnabled, forKey: .isEnabled)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(lastRunAt, forKey: .lastRunAt)
+        try container.encodeIfPresent(refreshToken, forKey: .refreshToken)
+        try container.encodeIfPresent(refreshExpiresAt, forKey: .refreshExpiresAt)
     }
 
     var isLocal: Bool {
@@ -200,9 +214,14 @@ enum AccountPolicy {
     ) throws -> String {
         let normalized = AccessToken.normalize(rawToken)
         guard AccessToken.isUsable(normalized, provider: provider) else { throw AccountError.invalidToken }
-        let duplicate = existing.first {
-            $0.id != excluding && $0.provider == provider
-                && $0.manualToken.map(AccessToken.normalize) == normalized
+        let duplicate = existing.first { account in
+            guard account.id != excluding, account.provider == provider else { return false }
+            if let token = account.manualToken,
+               AccessToken.normalize(token) == normalized { return true }
+            if account.isLocal,
+               let token = OpenIDEABridge.token(for: account),
+               AccessToken.normalize(token) == normalized { return true }
+            return false
         }
         if let duplicate { throw AccountError.duplicate(name: duplicate.name) }
         return normalized
@@ -293,10 +312,24 @@ struct AccountFileStore {
             }
             return contents.accounts
         } catch let error as StoreError {
+            backupCorruptFileIfNeeded()
             throw error
         } catch {
+            backupCorruptFileIfNeeded()
             throw StoreError.decode(error.localizedDescription)
         }
+    }
+
+    /// 解码失败时把坏配置另存一份，避免后续保存覆盖后无法找回。
+    private func backupCorruptFileIfNeeded() {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "-")
+        let backup = URL(fileURLWithPath: fileURL.path + ".corrupt-\(stamp)")
+        guard !fm.fileExists(atPath: backup.path) else { return }
+        try? fm.copyItem(at: fileURL, to: backup)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backup.path)
     }
 
     /// 只在默认配置路径上迁移，避免影响 SelfTest 使用的临时文件。

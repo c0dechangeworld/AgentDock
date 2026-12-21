@@ -63,11 +63,20 @@ struct QoderMachine: Sendable {
             let pipe = Pipe()
             process.standardOutput = pipe
             process.standardError = Pipe()
-            if (try? process.run()) != nil {
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                process.waitUntilExit()
-                if process.terminationStatus == 0, let machine = parse(data) { return machine }
+            do {
+                try process.run()
+            } catch {
+                continue
             }
+            let semaphore = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in semaphore.signal() }
+            if semaphore.wait(timeout: .now() + 5) == .timedOut {
+                process.terminate()
+                _ = semaphore.wait(timeout: .now() + 1)
+                continue
+            }
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            if process.terminationStatus == 0, let machine = parse(data) { return machine }
         }
         for url in cacheURLs {
             guard let data = try? Data(contentsOf: url), let machine = parse(data) else { continue }
@@ -214,15 +223,20 @@ struct QoderClient {
         let payload = try await getCampaigns()
         let benefitCampaigns = payload.campaigns?.filter { $0.actionType?.uppercased() == "CLAIM_BENEFIT" } ?? []
         let claimable = Self.claimableCampaign(in: payload)
+        let claimed = benefitCampaigns.filter { $0.claimStatus?.uppercased() == "CLAIMED" }
         let checkedIn = !benefitCampaigns.isEmpty && claimable == nil
         let quota = try? await fetchQuota()
+        let todayCredit = claimable?.benefit?.amount
+            ?? claimed.last?.benefit?.amount
+            ?? benefitCampaigns.last?.benefit?.amount
+            ?? 0
 
         return CheckinStatus(
             active: !benefitCampaigns.isEmpty,
             todayCheckedIn: checkedIn,
             streakDays: 0,
             dailyCredit: claimable?.benefit?.amount ?? 0,
-            todayCredit: checkedIn ? (benefitCampaigns.first?.benefit?.amount ?? 0) : 0,
+            todayCredit: checkedIn ? todayCredit : 0,
             isStreakDay: false,
             nextStreakDay: 0,
             activityName: claimable?.campaignKey ?? benefitCampaigns.first?.campaignKey ?? "",
@@ -261,11 +275,14 @@ struct QoderClient {
             throw ClientError.badPayload(error.localizedDescription)
         }
         if claim.replayed == true { return .alreadyClaimed }
-        return .claimed(
-            credit: claim.benefit?.amount ?? campaign.benefit?.amount ?? 0,
-            streakDays: 0,
-            isStreakDay: false
-        )
+        let successStatuses: Set<String> = ["SUCCESS", "SUCCEEDED", "OK", "GRANTED", "CLAIMED"]
+        if let status = claim.status?.uppercased(), !successStatuses.contains(status) {
+            return .unknown(code: 0, message: "领取状态异常：\(claim.status ?? "")")
+        }
+        guard let credit = claim.benefit?.amount ?? campaign.benefit?.amount, credit > 0 else {
+            return .unknown(code: 0, message: "领取响应缺少权益信息")
+        }
+        return .claimed(credit: credit, streakDays: 0, isStreakDay: false)
     }
 
     // MARK: - 纯逻辑（离线可测）
@@ -316,6 +333,7 @@ struct QoderClient {
         let data: Data
         let status: Int
         (data, status) = try await send(QoderEndpoints.usage, method: "GET", body: nil)
+        if status == 401 { throw ClientError.unauthorized }
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
         guard let quota = Self.quota(from: data) else {
             throw ClientError.badPayload("addOnQuota 字段缺失")

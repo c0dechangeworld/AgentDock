@@ -43,7 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel() {
         if panel == nil {
-            let host = NSHostingController(rootView: MenuContent(store: .shared))
+            let store = MainActor.assumeIsolated { CheckinStore.shared }
+            let host = NSHostingController(rootView: MenuContent(store: store))
             let window = NSWindow(contentViewController: host)
             window.title = "AgentDock"
             // 内容区已有标题，隐藏系统标题栏文字，避免重复。
@@ -60,5 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            CheckinStore.shared.flushPendingWrites()
+        }
     }
 }

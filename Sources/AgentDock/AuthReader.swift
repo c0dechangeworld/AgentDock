@@ -20,6 +20,8 @@ struct AuthReader {
         var userId: String?
         /// 账号备注名（来自 `account.nickname` / `phoneNumber` / `uin`），可能取不到。
         var displayName: String? = nil
+        /// 官方插件登录握手拿到的刷新令牌；桌面端认证文件里也可能带（加密或明文）。
+        var refreshToken: String? = nil
     }
 
     enum ReadError: LocalizedError {
@@ -58,13 +60,30 @@ struct AuthReader {
             at: dir,
             includingPropertiesForKeys: nil
         ) else { return [] }
-        return entries
+        struct Entry {
+            let url: URL
+            let priority: Int
+            let expiry: Date
+        }
+        let candidates = entries
             .filter { $0.pathExtension == "info" }
+            .map { Entry(url: $0, priority: priority(of: $0), expiry: expiry(of: $0)) }
+        return candidates
             .sorted { lhs, rhs in
-                let lp = priority(of: lhs), rp = priority(of: rhs)
-                if lp != rp { return lp < rp }
-                return lhs.lastPathComponent < rhs.lastPathComponent
+                if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+                if lhs.expiry != rhs.expiry { return lhs.expiry > rhs.expiry }
+                return lhs.url.lastPathComponent < rhs.url.lastPathComponent
             }
+            .map(\.url)
+    }
+
+    /// 读取认证文件里的到期时间，仅用于候选排序；读不到按最早处理。
+    private static func expiry(of url: URL) -> Date {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let auth = root["auth"] as? [String: Any],
+              let date = date(fromMilliseconds: auth["expiresAt"]) else { return .distantPast }
+        return date
     }
 
     private static func priority(of url: URL) -> Int {
@@ -316,7 +335,7 @@ struct AuthReader {
 
         for account in candidates {
             if let name = text(account["nickname"]) { return name }
-            if let phone = text(account["phoneNumber"]) { return phone }
+            if let phone = text(account["phoneNumber"]) { return maskPhone(phone) }
             if let uin = text(account["uin"]) { return "账号 \(uin.suffix(6))" }
             if let uid = text(account["uid"]) { return "账号 \(uid.prefix(8))" }
         }

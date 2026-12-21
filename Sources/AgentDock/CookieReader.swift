@@ -64,12 +64,21 @@ struct CookieReader {
 
     /// 读取单个 cookie 库，返回拼接好的 Cookie 头；没有可用 cookie 时返回 nil。
     func readOne(_ url: URL) throws -> Session? {
-        // 复制到临时文件再读，避免与正在运行的 WorkBuddy 抢 WAL 锁。
-        let tmp = FileManager.default.temporaryDirectory
-            .appending(path: "wb-cookies-\(UUID().uuidString).sqlite")
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        try? FileManager.default.copyItem(at: url, to: tmp)
-        if !FileManager.default.fileExists(atPath: tmp.path) {
+        // 复制到临时目录再读，并带上 -wal / -shm，避免遗漏尚未合并的近期 cookie。
+        let tempDir = FileManager.default.temporaryDirectory
+            .appending(path: "wb-cookies-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let tmp = tempDir.appending(path: url.lastPathComponent)
+        try? fm.copyItem(at: url, to: tmp)
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = URL(fileURLWithPath: url.path + suffix)
+            if fm.fileExists(atPath: sidecar.path) {
+                try? fm.copyItem(at: sidecar, to: URL(fileURLWithPath: tmp.path + suffix))
+            }
+        }
+        if !fm.fileExists(atPath: tmp.path) {
             throw ReadError.sqlite("无法读取 \(url.path)")
         }
 
